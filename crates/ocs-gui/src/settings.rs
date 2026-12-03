@@ -1,5 +1,5 @@
-//! Persistent GUI settings (~/.config/opencoolscan/settings.json), like Nikon Scan's
-//! remembered preferences.
+//! Persistent GUI settings (~/.config/opencoolscan/settings.json): the scan window
+//! settings, the tool palettes and Nikon Scan's "Preferences" categories.
 
 use std::path::PathBuf;
 
@@ -9,24 +9,360 @@ use ocs_core::output::Format;
 use ocs_core::process::{FilmType, ProcessSettings};
 use ocs_core::scanner::{AutoExposure, Exposure};
 
+/// The scan window's "Film Type" menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum FilmKind {
+    #[default]
+    Positive,
+    NegColor,
+    NegMono,
+}
+
+impl FilmKind {
+    pub const ALL: [FilmKind; 3] = [FilmKind::Positive, FilmKind::NegColor, FilmKind::NegMono];
+    pub fn label(self) -> &'static str {
+        match self {
+            FilmKind::Positive => "Positive",
+            FilmKind::NegColor => "Neg (Color)",
+            FilmKind::NegMono => "Neg (Mono)",
+        }
+    }
+    pub fn is_negative(self) -> bool {
+        self != FilmKind::Positive
+    }
+}
+
+/// Film type for the processing pipeline from the film type and colour model menus.
+pub fn film_type(kind: FilmKind, grayscale: bool) -> FilmType {
+    match (kind, grayscale) {
+        (FilmKind::Positive, false) => FilmType::Positive,
+        (FilmKind::Positive, true) => FilmType::BwPositive,
+        (FilmKind::NegColor, false) => FilmType::ColorNegative,
+        (FilmKind::NegColor, true) | (FilmKind::NegMono, _) => FilmType::BwNegative,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[allow(clippy::enum_variant_names)] // the palette's own wording: "Keep this …"
+pub enum CropMode {
+    #[default]
+    KeepCrop,
+    KeepOutputSize,
+    KeepFileSize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum Unit {
+    #[default]
+    Pixels,
+    Inches,
+    Cm,
+}
+
+impl Unit {
+    pub const ALL: [Unit; 3] = [Unit::Pixels, Unit::Inches, Unit::Cm];
+    pub fn label(self) -> &'static str {
+        match self {
+            Unit::Pixels => "pixels",
+            Unit::Inches => "inches",
+            Unit::Cm => "cm",
+        }
+    }
+}
+
+/// The "Crop" palette: output size and resolution.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CropSettings {
+    pub mode: CropMode,
+    pub unit: Unit,
+    /// Output resolution (pixels per inch of output).
+    pub resolution: f32,
+    /// Scale in percent (output size / original size on the film).
+    pub scale: f32,
+    /// Requested output size for "Keep this Output Size", in `unit`.
+    pub out_w: f32,
+    pub out_h: f32,
+    /// Requested file size for "Keep this File Size", in MB.
+    pub file_mb: f32,
+}
+
+impl Default for CropSettings {
+    fn default() -> Self {
+        CropSettings {
+            mode: CropMode::KeepCrop,
+            unit: Unit::Pixels,
+            resolution: 2900.0,
+            scale: 100.0,
+            out_w: 6.0,
+            out_h: 4.0,
+            file_mb: 20.0,
+        }
+    }
+}
+
+/// "File Saving Options" dialog.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FileNaming {
+    pub prefix: String,
+    pub suffix: String,
+    pub digits: u32,
+    pub next_index: u32,
+}
+
+impl Default for FileNaming {
+    fn default() -> Self {
+        FileNaming {
+            prefix: "scan".into(),
+            suffix: String::new(),
+            digits: 3,
+            next_index: 1,
+        }
+    }
+}
+
+impl FileNaming {
+    pub fn name(&self, index: u32, ext: &str) -> String {
+        format!(
+            "{}{:0w$}{}.{}",
+            self.prefix,
+            index,
+            self.suffix,
+            ext,
+            w = self.digits as usize
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BeforeScan {
+    pub autofocus: bool,
+    pub ae_positive: bool,
+    pub ae_negative: bool,
+}
+
+impl Default for BeforeScan {
+    fn default() -> Self {
+        BeforeScan {
+            autofocus: true,
+            ae_positive: true,
+            ae_negative: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SingleScanPrefs {
+    pub before: BeforeScan,
+    pub save_to_disk: bool,
+    pub close_and_eject: bool,
+}
+
+impl Default for SingleScanPrefs {
+    fn default() -> Self {
+        SingleScanPrefs {
+            before: BeforeScan::default(),
+            save_to_disk: true,
+            close_and_eject: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BatchScanPrefs {
+    pub prompt: bool,
+    pub scan_log: bool,
+    pub before: BeforeScan,
+    pub save_to_disk: bool,
+    pub stop_on_errors: bool,
+    pub close_and_eject: bool,
+}
+
+impl Default for BatchScanPrefs {
+    fn default() -> Self {
+        BatchScanPrefs {
+            prompt: true,
+            scan_log: true,
+            before: BeforeScan::default(),
+            save_to_disk: true,
+            stop_on_errors: true,
+            close_and_eject: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PreviewPrefs {
+    pub before: BeforeScan,
+    pub multi_sampling: bool,
+    pub digital_ice: bool,
+    pub cache: bool,
+}
+
+impl Default for PreviewPrefs {
+    fn default() -> Self {
+        PreviewPrefs {
+            before: BeforeScan::default(),
+            multi_sampling: false,
+            digital_ice: true,
+            cache: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct AutoActions {
+    pub preview_single: bool,
+    pub preview_multiple: bool,
+    pub thumbs_few: bool,
+    pub thumbs_many: bool,
+    pub af_on_focus_move: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AdvancedColor {
+    /// White / gray / black point targets: master, R, G, B.
+    pub white: [u8; 4],
+    pub gray: [u8; 3],
+    pub black: [u8; 4],
+    /// Auto contrast: percent excluded at the black and white ends.
+    pub ac_black: f32,
+    pub ac_white: f32,
+    /// Sample point size (1, 3 or 5 pixels square).
+    pub sample: u8,
+}
+
+impl Default for AdvancedColor {
+    fn default() -> Self {
+        AdvancedColor {
+            white: [255; 4],
+            gray: [128; 3],
+            black: [0; 4],
+            ac_black: 0.5,
+            ac_white: 0.5,
+            sample: 1,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GridPrefs {
+    pub color: [u8; 3],
+    pub spacing_mm: f32,
+    pub subdivisions: u32,
+}
+
+impl Default for GridPrefs {
+    fn default() -> Self {
+        GridPrefs {
+            color: [0x40, 0x80, 0xFF],
+            spacing_mm: 5.0,
+            subdivisions: 2,
+        }
+    }
+}
+
+/// Nikon Scan's "Preferences" dialog.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Prefs {
+    pub preview_gamma: f32,
+    pub use_cms: bool,
+    pub temp_dir: PathBuf,
+    pub single: SingleScanPrefs,
+    pub batch: BatchScanPrefs,
+    pub default_format: Format,
+    pub jpeg_quality: u8,
+    pub auto: AutoActions,
+    pub advanced: AdvancedColor,
+    pub preview: PreviewPrefs,
+    pub grid: GridPrefs,
+}
+
+impl Default for Prefs {
+    fn default() -> Self {
+        Prefs {
+            preview_gamma: 2.2,
+            use_cms: true,
+            temp_dir: std::env::temp_dir().join("opencoolscan"),
+            single: SingleScanPrefs::default(),
+            batch: BatchScanPrefs::default(),
+            default_format: Format::Tiff16,
+            jpeg_quality: 90,
+            auto: AutoActions::default(),
+            advanced: AdvancedColor::default(),
+            preview: PreviewPrefs::default(),
+            grid: GridPrefs::default(),
+        }
+    }
+}
+
+/// On/off check boxes in the palette title bars.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ToolEnables {
+    pub curves: bool,
+    pub color_balance: bool,
+    pub usm: bool,
+    pub lch: bool,
+    /// Digital ICE4 Advanced: "Enable Digital ICE" (the mode is `proc.dust`).
+    pub ice: bool,
+    /// "Enable Post Processing" (Digital ROC / GEM).
+    pub post_processing: bool,
+    /// "Enable Digital DEE".
+    pub dee: bool,
+}
+
+impl Default for ToolEnables {
+    fn default() -> Self {
+        ToolEnables {
+            curves: true,
+            color_balance: true,
+            usm: true,
+            lch: true,
+            ice: false,
+            post_processing: false,
+            dee: false,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GuiSettings {
     pub dpi: u32,
     pub bits16: bool,
+    /// Exposure metering used when auto exposure is on (see the Preferences).
     pub ae: AutoExposure,
     pub exposure: Exposure,
-    pub autofocus: bool,
+    /// Analog gain in EV: master, red, green, blue.
+    pub analog_ev: [f32; 4],
     pub passes: u32,
     pub hw_samples: u8,
     pub hw_negative: bool,
     pub offset_mm: f64,
     pub out_dir: PathBuf,
-    pub basename: String,
+    pub naming: FileNaming,
     pub format: Format,
     pub save_raw: bool,
+    pub film_kind: FilmKind,
+    pub grayscale: bool,
     pub proc: ProcessSettings,
+    pub enables: ToolEnables,
+    pub crop: CropSettings,
+    pub prefs: Prefs,
+    /// Expanded palettes in the tool chest, by palette index.
+    pub expanded: Vec<bool>,
+    /// User settings (Settings menu → Set User Settings).
+    pub user_settings: Option<Box<GuiSettings>>,
 }
 
 impl Default for GuiSettings {
@@ -36,17 +372,55 @@ impl Default for GuiSettings {
             bits16: true,
             ae: AutoExposure::Smart,
             exposure: Exposure::default(),
-            autofocus: true,
+            analog_ev: [0.0; 4],
             passes: 1,
             hw_samples: 1,
             hw_negative: false,
             offset_mm: 0.0,
-            out_dir: std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join("Pictures").join("OpenCoolScan"),
-            basename: "scan".into(),
+            out_dir: std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .unwrap_or_default()
+                .join("Pictures")
+                .join("OpenCoolScan"),
+            naming: FileNaming::default(),
             format: Format::Tiff16,
             save_raw: false,
-            proc: ProcessSettings { film: FilmType::ColorNegative, ..Default::default() },
+            film_kind: FilmKind::NegColor,
+            grayscale: false,
+            proc: ProcessSettings {
+                film: FilmType::ColorNegative,
+                ..Default::default()
+            },
+            enables: ToolEnables::default(),
+            crop: CropSettings::default(),
+            prefs: Prefs::default(),
+            expanded: vec![],
+            user_settings: None,
         }
+    }
+}
+
+impl GuiSettings {
+    /// The scan-window settings only (what "Save Settings" stores), without
+    /// preferences, palette layout or nested user settings.
+    pub fn scan_settings(&self) -> GuiSettings {
+        GuiSettings {
+            prefs: Prefs::default(),
+            expanded: vec![],
+            user_settings: None,
+            ..self.clone()
+        }
+    }
+
+    /// Replace the scan-window settings, keeping preferences and layout.
+    pub fn apply_scan_settings(&mut self, s: &GuiSettings) {
+        let prefs = self.prefs.clone();
+        let expanded = self.expanded.clone();
+        let user = self.user_settings.take();
+        *self = s.clone();
+        self.prefs = prefs;
+        self.expanded = expanded;
+        self.user_settings = user;
     }
 }
 
@@ -54,12 +428,21 @@ fn enabled() -> bool {
     std::env::var_os("OCS_NO_SETTINGS").is_none()
 }
 
-pub fn path() -> PathBuf {
+pub fn config_dir() -> PathBuf {
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
         .unwrap_or_else(|| PathBuf::from("."));
-    base.join("opencoolscan").join("settings.json")
+    base.join("opencoolscan")
+}
+
+pub fn path() -> PathBuf {
+    config_dir().join("settings.json")
+}
+
+/// Folder holding the named settings of the Settings menu ("Saved Settings").
+pub fn saved_dir() -> PathBuf {
+    config_dir().join("saved")
 }
 
 pub fn load() -> GuiSettings {
@@ -93,6 +476,44 @@ pub fn save_json(json: &str) {
     }
 }
 
+/// Names of the settings saved with "Save Settings...", sorted.
+pub fn saved_names() -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(saved_dir())
+        .map(|d| {
+            d.filter_map(|e| e.ok())
+                .filter_map(|e| {
+                    e.path()
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .map(String::from)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    v.sort();
+    v
+}
+
+pub fn save_named(name: &str, s: &GuiSettings) -> std::io::Result<()> {
+    std::fs::create_dir_all(saved_dir())?;
+    std::fs::write(
+        saved_dir().join(format!("{name}.json")),
+        to_json(&s.scan_settings()),
+    )
+}
+
+pub fn load_file(p: &std::path::Path) -> Option<GuiSettings> {
+    serde_json::from_str(&std::fs::read_to_string(p).ok()?).ok()
+}
+
+pub fn load_named(name: &str) -> Option<GuiSettings> {
+    load_file(&saved_dir().join(format!("{name}.json")))
+}
+
+pub fn delete_named(name: &str) {
+    let _ = std::fs::remove_file(saved_dir().join(format!("{name}.json")));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -102,12 +523,48 @@ mod tests {
         let mut s = GuiSettings::default();
         s.dpi = 1450;
         s.proc.unscratch = 0.5;
+        s.prefs.single.save_to_disk = false;
         let j = to_json(&s);
         let back: GuiSettings = serde_json::from_str(&j).unwrap();
         assert_eq!(back, s);
         // older files with fewer fields still load
-        let partial: GuiSettings = serde_json::from_str(r#"{"dpi": 725}"#).unwrap();
+        let partial: GuiSettings =
+            serde_json::from_str(r#"{"dpi": 725, "basename": "x"}"#).unwrap();
         assert_eq!(partial.dpi, 725);
-        assert_eq!(partial.basename, "scan");
+        assert_eq!(partial.naming.prefix, "scan");
+        assert!(partial.prefs.single.save_to_disk);
+    }
+
+    #[test]
+    fn file_names_follow_the_naming_options() {
+        let n = FileNaming {
+            prefix: "roll1-".into(),
+            suffix: "_v".into(),
+            digits: 4,
+            next_index: 7,
+        };
+        assert_eq!(n.name(7, "tif"), "roll1-0007_v.tif");
+    }
+
+    #[test]
+    fn film_menus_map_to_pipeline_film_types() {
+        assert_eq!(film_type(FilmKind::Positive, false), FilmType::Positive);
+        assert_eq!(film_type(FilmKind::Positive, true), FilmType::BwPositive);
+        assert_eq!(
+            film_type(FilmKind::NegColor, false),
+            FilmType::ColorNegative
+        );
+        assert_eq!(film_type(FilmKind::NegMono, false), FilmType::BwNegative);
+    }
+
+    #[test]
+    fn scan_settings_leave_preferences_alone() {
+        let mut a = GuiSettings::default();
+        a.prefs.preview_gamma = 1.8;
+        let mut b = GuiSettings::default();
+        b.dpi = 966;
+        a.apply_scan_settings(&b);
+        assert_eq!(a.dpi, 966);
+        assert_eq!(a.prefs.preview_gamma, 1.8);
     }
 }

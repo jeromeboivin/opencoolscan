@@ -13,11 +13,19 @@ pub struct Planes {
 
 impl Planes {
     pub fn new(width: usize, height: usize, channels: usize) -> Self {
-        Planes { width, height, c: vec![vec![0.0; width * height]; channels] }
+        Planes {
+            width,
+            height,
+            c: vec![vec![0.0; width * height]; channels],
+        }
     }
 
     pub fn from_raw(img: &RawImage) -> Self {
-        let (w, h, ch) = (img.width as usize, img.height as usize, img.channels as usize);
+        let (w, h, ch) = (
+            img.width as usize,
+            img.height as usize,
+            img.channels as usize,
+        );
         let mut p = Planes::new(w, h, ch);
         for (c, plane) in p.c.iter_mut().enumerate() {
             plane.par_iter_mut().enumerate().for_each(|(i, v)| {
@@ -29,7 +37,14 @@ impl Planes {
 
     pub fn to_raw(&self, res_x: u32, res_y: u32) -> RawImage {
         let ch = self.c.len();
-        let mut img = RawImage::new(self.width as u32, self.height as u32, ch as u8, res_x, res_y, 16);
+        let mut img = RawImage::new(
+            self.width as u32,
+            self.height as u32,
+            ch as u8,
+            res_x,
+            res_y,
+            16,
+        );
         img.data.par_chunks_mut(ch).enumerate().for_each(|(i, px)| {
             for c in 0..ch {
                 px[c] = (self.c[c][i].clamp(0.0, 1.0) * 65535.0 + 0.5) as u16;
@@ -130,7 +145,9 @@ pub fn gauss_blur(src: &[f32], w: usize, h: usize, sigma: f32) -> Vec<f32> {
         return src.to_vec();
     }
     // box radius for 3 passes approximating sigma
-    let r = (((12.0 * sigma * sigma / 3.0) + 1.0).sqrt() / 2.0).round().max(1.0) as usize;
+    let r = (((12.0 * sigma * sigma / 3.0) + 1.0).sqrt() / 2.0)
+        .round()
+        .max(1.0) as usize;
     let a = box_blur(src, w, h, r);
     let b = box_blur(&a, w, h, r);
     box_blur(&b, w, h, r)

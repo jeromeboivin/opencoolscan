@@ -20,7 +20,7 @@ SANE `coolscan2`/`coolscan3` backends. It is documented in [docs/PROTOCOL.md](do
 | Nikon Scan feature | OpenCoolScan |
 |---|---|
 | Scanning at 8/12 bits and 90–2900 dpi, with frame selection | ✅ tested on a real LS-40 |
-| Batch scanning of frames from the strip holder (SA-21), thumbnails | ✅ "Multi-view" |
+| Batch scanning of frames from the strip holder (SA-21), thumbnails | ✅ thumbnail drawer, Ctrl/Shift selection |
 | Detecting the pictures actually on the strip, frame position adjustment | ✅ `ocs detect`, `--auto-frames`, `--offset-mm`, GUI "Detect frames" |
 | Pictures straddling two holder slots | ✅ scanned one slot at a time and stitched (the SA-21 cannot move the film past the end of a slot) |
 | Cropping | manual: drag on the preview, or `--area`. Detected frames are scanned across the whole film width with 1.5 mm of film around the picture, so nothing is lost before editing |
@@ -30,7 +30,7 @@ SANE `coolscan2`/`coolscan3` backends. It is documented in [docs/PROTOCOL.md](do
 | — (not in Nikon Scan) | ✅ **scratch and spot removal without IR**, which also works on silver B&W film (Digital ICE does not) |
 | Digital ROC / GEM / DEE | ✅ equivalents: colour restoration, grain reduction, shadow/highlight adjustment |
 | Multi-sample scanning | ✅ hardware multi-sampling (LS-50/5000), or several passes registered and averaged (LS-40) |
-| Curve editor, brightness/contrast/gamma, saturation, unsharp mask, rotate/flip | ✅ |
+| Curves (levels + per-channel), Color Balance, LCH Editor, unsharp mask, rotate/flip, Analog Gain | ✅ |
 | Remembered settings | ✅ GUI: `~/.config/opencoolscan/settings.json` |
 | Output: TIFF 8/16-bit (optionally RGB + IR), PNG, JPEG | ✅ |
 
@@ -66,14 +66,21 @@ target/release/ocs info
 target/release/opencoolscan
 ```
 
-1. Insert the film holder. The scanner model and firmware appear at the top of the window.
-2. Choose the film type: colour negative, slide, B&W negative or B&W positive.
-3. **Detect frames** finds the pictures on the strip and where each one sits. Or pick a holder
-   slot, and adjust the film position with the offset slider.
-4. **Preview** the frame. To crop, drag a rectangle on the preview. Adjust the curves,
-   histogram, cleaning and enhancement options.
-5. **Scan** the selected frames to the output folder. Multi-view shows thumbnails of the whole
-   strip.
+The interface follows **Nikon Scan 4**: a scan window with its control area, a tool palette
+(Layout Tools, Information, Crop, Curves, Color Balance, Unsharp Mask, LCH Editor,
+Digital ICE4 Advanced, Analog Gain, Scanner Extras), the Preferences dialog and image
+
+1. Insert the film holder. The scan window opens with the scanner's name in its title bar.
+2. Choose the film type (Positive, Neg (Color), Neg (Mono)) and the colour model.
+3. With the strip holder, open the thumbnail drawer (the tab at the left of the preview) to
+   pick frames; Ctrl+click or Shift+click selects several for a batch scan. **Scanner →
+   Detect Frames on Strip** (or Scanner Extras) finds the pictures actually on the strip,
+   even when they straddle holder slots.
+4. **Preview**. Drag on the preview to crop; the zoom button previews the crop at a higher
+   resolution. Set the output size and resolution in the Crop palette, and adjust Curves,
+   Color Balance, LCH, Unsharp Mask, Digital ICE (dust), ROC/GEM/DEE and Analog Gain.
+5. **Scan**. The image opens in its own window and, with *Save to disk* (Preferences →
+   Single Scan / Batch Scan, on by default), is saved using **File → File Saving Options**.
 
 ## Command-line examples
 

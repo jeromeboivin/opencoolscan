@@ -39,11 +39,26 @@ pub struct SimConfig {
     /// Shift of the exposed pictures along the strip, in max-res pixels (real strips are
     /// rarely aligned with the holder slots).
     pub picture_shift: u32,
+    /// Report the film adapter's VPD pages in page C1 (as the real scanner does). Nikon Scan
+    /// capability the simulator does not model yet.
+    pub adapter_pages: bool,
 }
 
 impl Default for SimConfig {
     fn default() -> Self {
-        SimConfig { film: FilmKind::ColorNegative, frames: 6, loaded: true, max_bits: 14, noise: 0.002, exposed_frames: 6, slot_travel_limit: true, picture_shift: 0, slot_overshoot: 0, slot_x_jitter: 0 }
+        SimConfig {
+            film: FilmKind::ColorNegative,
+            frames: 6,
+            loaded: true,
+            max_bits: 14,
+            noise: 0.002,
+            exposed_frames: 6,
+            slot_travel_limit: true,
+            picture_shift: 0,
+            slot_overshoot: 0,
+            slot_x_jitter: 0,
+            adapter_pages: true,
+        }
     }
 }
 
@@ -74,6 +89,11 @@ pub struct SimDevice {
 }
 
 impl SimDevice {
+    /// Bytes queued on the IN pipe.
+    pub fn pending(&self) -> usize {
+        self.out_queue.len()
+    }
+
     pub fn new(cfg: SimConfig) -> Self {
         SimDevice {
             cfg,
@@ -152,7 +172,11 @@ impl SimDevice {
             let f = frame + 1.0;
             let sky = (1.0 - v) * 0.8;
             let sun = (-(((u - 0.3 * f / 3.0).powi(2) + (v - 0.3).powi(2)) / 0.01)).exp();
-            let ground = if v > 0.6 { 0.35 + 0.15 * ((u * 40.0 * f).sin() * 0.5 + 0.5) } else { 0.0 };
+            let ground = if v > 0.6 {
+                0.35 + 0.15 * ((u * 40.0 * f).sin() * 0.5 + 0.5)
+            } else {
+                0.0
+            };
             let tint = match c {
                 0 => 0.9 + 0.1 * (f * 0.7).sin(),
                 1 => 0.8,
@@ -174,14 +198,22 @@ impl SimDevice {
             }
             FilmKind::Slide => {
                 let s = scene(c);
-                if in_image { 0.02 + 0.93 * s } else { 0.003 }
+                if in_image {
+                    0.02 + 0.93 * s
+                } else {
+                    0.003
+                }
             }
             FilmKind::BlackAndWhite => {
                 let l = (scene(0) + scene(1) + scene(2)) / 3.0;
                 0.9 * 10f64.powf(-1.8 * l)
             }
         };
-        let ir_block = if self.cfg.film == FilmKind::BlackAndWhite { 1.0 } else { 1.0 };
+        let ir_block = if self.cfg.film == FilmKind::BlackAndWhite {
+            1.0
+        } else {
+            1.0
+        };
         t * dust * ir_block
     }
 
@@ -232,7 +264,11 @@ impl SimDevice {
             }
             op::INQUIRY => {
                 let alloc = cdb[4] as usize;
-                let resp = if cdb[1] & 1 == 0 { self.std_inquiry() } else { self.page_c1() };
+                let resp = if cdb[1] & 1 == 0 {
+                    self.std_inquiry()
+                } else {
+                    self.vpd_page(cdb[2])
+                };
                 let mut r = resp;
                 r.resize(alloc, 0);
                 self.out_queue.extend(r);
@@ -275,16 +311,42 @@ impl SimDevice {
             op::SCAN => {
                 self.scan_colors = data.to_vec();
                 self.scan_line = 0;
-                let w = self.scan_colors.first().and_then(|&c| self.windows.get(c as usize).cloned().flatten());
+                let w = self
+                    .scan_colors
+                    .first()
+                    .and_then(|&c| self.windows.get(c as usize).cloned().flatten());
                 if let Some(w) = w {
                     match w.kind {
-                        crate::protocol::ScanKind::AutoExposure | crate::protocol::ScanKind::AutoExposureWb => {
-                            self.auto_expose(&w, w.kind == crate::protocol::ScanKind::AutoExposureWb);
+                        crate::protocol::ScanKind::AutoExposure
+                        | crate::protocol::ScanKind::AutoExposureWb => {
+                            self.auto_expose(
+                                &w,
+                                w.kind == crate::protocol::ScanKind::AutoExposureWb,
+                            );
                         }
                         _ => {}
                     }
                 }
                 self.busy_ticks = 1;
+            }
+            op::READ if cdb[2] == 0x8f => {
+                // Frame table (read by Nikon Scan): header + 8 bytes per holder slot.
+                let len = Self::data_in_len(cdb);
+                let n = self.cfg.frames as usize;
+                let mut r = vec![0u8; 4 + 8 * n];
+                r[0..2].copy_from_slice(&((8 * n + 2) as u16).to_be_bytes());
+                r[2] = n as u8;
+                for k in 0..n {
+                    let pos = k as u32 * FRAME_OFFSET;
+                    r[4 + 8 * k..8 + 8 * k].copy_from_slice(&pos.to_be_bytes());
+                }
+                r.resize(len, 0);
+                self.out_queue.extend(r);
+            }
+            op::READ if cdb[2] != 0 => {
+                // other data type codes (e.g. 0x8e, read by Nikon Scan): not modelled
+                let len = Self::data_in_len(cdb);
+                self.out_queue.extend(vec![0u8; len]);
             }
             op::READ => {
                 let len = Self::data_in_len(cdb);
@@ -334,12 +396,52 @@ impl SimDevice {
         r
     }
 
+    /// Vital product data page `page` (`12 01 page …`). Page 00 lists the pages, like the
+    /// real LS-40 (minus the undocumented D1/E1/F0/F8/E2/FB/FC); pages 01–61 hold the ASCII
+    /// name of an object (01 = film adapter).
+    fn vpd_page(&self, page: u8) -> Vec<u8> {
+        let name: &[u8] = match page {
+            0xc1 => return self.page_c1(),
+            0x00 => {
+                let list = [0x00, 0x01, 0x40, 0x41, 0x46, 0x50, 0x51, 0x60, 0x61, 0xc1];
+                let mut r = vec![0x06, 0x00, 0x00, list.len() as u8];
+                r.extend(list);
+                return r;
+            }
+            0x01 => match self.cfg.frames {
+                0 => b"",
+                1 => b"Mount",
+                _ => b"6Strip",
+            },
+            0x40 => b"SCAN Motor",
+            0x41 => b"AF Motor",
+            0x46 => b"6SA_OBJECT",
+            0x50 => b"DA_COARSE",
+            0x51 => b"DA_FINE",
+            0x60 => b"EXP_TIME",
+            0x61 => b"GAIN",
+            _ => b"",
+        };
+        let mut r = vec![0x06, page, 0x00, 0x00, 0x00];
+        r.extend(name);
+        r.push(0);
+        r[3] = (r.len() - 4) as u8;
+        r
+    }
+
     fn page_c1(&self) -> Vec<u8> {
         let mut r = vec![0u8; 0x60];
         r[1] = 0xc1;
         r[3] = (0x60 - 4) as u8;
-        let put16 = |r: &mut Vec<u8>, o: usize, v: u32| r[o..o + 2].copy_from_slice(&(v as u16).to_be_bytes());
-        let put32 = |r: &mut Vec<u8>, o: usize, v: u32| r[o..o + 4].copy_from_slice(&v.to_be_bytes());
+        let put16 = |r: &mut Vec<u8>, o: usize, v: u32| {
+            r[o..o + 2].copy_from_slice(&(v as u16).to_be_bytes())
+        };
+        let put32 =
+            |r: &mut Vec<u8>, o: usize, v: u32| r[o..o + 4].copy_from_slice(&v.to_be_bytes());
+        if self.cfg.adapter_pages {
+            r[0x0e] = 0x01;
+            r[0x0f] = 0x46;
+        }
         put16(&mut r, 0x12, RES_MAX);
         put16(&mut r, 0x14, RES_MAX);
         put16(&mut r, 0x16, RES_MIN);
@@ -371,7 +473,8 @@ impl SimDevice {
         let target = 0.92;
         if wb {
             for c in 0..3 {
-                self.exposure[c + 1] = (EXPOSURE_REF * target / maxt[c].max(1e-3)).min(EXPOSURE_REF * 40.0);
+                self.exposure[c + 1] =
+                    (EXPOSURE_REF * target / maxt[c].max(1e-3)).min(EXPOSURE_REF * 40.0);
             }
         } else {
             let m = maxt.iter().cloned().fold(0.0, f64::max).max(1e-3);
@@ -382,7 +485,11 @@ impl SimDevice {
     }
 
     fn read_lines(&mut self, len: usize) -> Vec<u8> {
-        let Some(w) = self.scan_colors.first().and_then(|&c| self.windows.get(c as usize).cloned().flatten()) else {
+        let Some(w) = self
+            .scan_colors
+            .first()
+            .and_then(|&c| self.windows.get(c as usize).cloned().flatten())
+        else {
             return vec![0; len];
         };
         let pitch_x = (RES_MAX / w.res_x as u32).max(1);
@@ -412,13 +519,21 @@ impl SimDevice {
                         3 => 2,
                         _ => 3,
                     };
-                    let exp = if ch == 3 { EXPOSURE_REF } else { self.exposure[color as usize] };
+                    let exp = if ch == 3 {
+                        EXPOSURE_REF
+                    } else {
+                        self.exposure[color as usize]
+                    };
                     let slot = (w.y / FRAME_OFFSET) as i32;
                     let jitter = (slot * self.cfg.slot_x_jitter) as f64;
                     for x in 0..lw {
-                        let xx = w.x as f64 + (x as u32 * pitch_x) as f64 + pitch_x as f64 / 2.0 + jitter;
+                        let xx = w.x as f64
+                            + (x as u32 * pitch_x) as f64
+                            + pitch_x as f64 / 2.0
+                            + jitter;
                         let t = self.transmittance(ch, xx, y);
-                        let mut v = (t * exp / EXPOSURE_REF + self.noise() * self.cfg.noise).clamp(0.0, 1.0);
+                        let mut v = (t * exp / EXPOSURE_REF + self.noise() * self.cfg.noise)
+                            .clamp(0.0, 1.0);
                         if w.negative && ch != 3 {
                             v = 1.0 - v;
                         }
@@ -483,7 +598,8 @@ impl BulkPipe for SimDevice {
             }
             return Ok(());
         }
-        let n = cdb_len(data[0]).ok_or_else(|| Error::Protocol(format!("sim: unknown opcode {:#x}", data[0])))?;
+        let n = cdb_len(data[0])
+            .ok_or_else(|| Error::Protocol(format!("sim: unknown opcode {:#x}", data[0])))?;
         if data.len() != n {
             return Err(Error::Protocol("sim: CDB length mismatch".into()));
         }
@@ -500,13 +616,25 @@ impl BulkPipe for SimDevice {
     }
 
     fn describe(&self) -> String {
-        format!("simulated LS-40 ({:?}, {} frames)", self.cfg.film, self.cfg.frames)
+        format!(
+            "simulated LS-40 ({:?}, {} frames)",
+            self.cfg.film, self.cfg.frames
+        )
     }
 }
 
 impl SimDevice {
     fn status_bytes(&self) -> [u8; 8] {
-        [0, self.sense[0], self.sense[1], self.sense[2], self.sense[3], 0, 0, 0]
+        [
+            0,
+            self.sense[0],
+            self.sense[1],
+            self.sense[2],
+            self.sense[3],
+            0,
+            0,
+            0,
+        ]
     }
 }
 

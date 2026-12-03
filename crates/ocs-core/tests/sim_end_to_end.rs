@@ -30,8 +30,14 @@ fn eject_and_load() {
     assert!(sc.has_document().unwrap());
     sc.eject().unwrap();
     assert!(!sc.has_document().unwrap());
-    let p = ScanParams { dpi: 290, ..Default::default() };
-    assert!(matches!(sc.scan(&p, &mut |_| true), Err(ocs_core::Error::NoDocument)));
+    let p = ScanParams {
+        dpi: 290,
+        ..Default::default()
+    };
+    assert!(matches!(
+        sc.scan(&p, &mut |_| true),
+        Err(ocs_core::Error::NoDocument)
+    ));
     sc.load().unwrap();
     assert!(sc.has_document().unwrap());
 }
@@ -54,9 +60,16 @@ fn scan_negative_with_ir_and_clean() {
     assert_eq!(sc.focus_position, 287);
     // AE should have balanced the orange mask: film base roughly equal in all channels
     let base = process::film::estimate_base(&process::Planes::from_raw(&raw));
-    assert!((base[0] - base[2]).abs() < 0.15, "base not balanced: {base:?}");
+    assert!(
+        (base[0] - base[2]).abs() < 0.15,
+        "base not balanced: {base:?}"
+    );
 
-    let s = ProcessSettings { film: FilmType::ColorNegative, dust: DustMode::Normal, ..Default::default() };
+    let s = ProcessSettings {
+        film: FilmType::ColorNegative,
+        dust: DustMode::Normal,
+        ..Default::default()
+    };
     let (out, rep) = process::process(&raw, &s);
     assert_eq!(out.channels, 3);
     let d = rep.dust.expect("dust report");
@@ -65,9 +78,18 @@ fn scan_negative_with_ir_and_clean() {
 
 #[test]
 fn eight_bit_odd_width_and_frames() {
-    let mut sc = open(SimConfig { film: FilmKind::Slide, ..Default::default() });
+    let mut sc = open(SimConfig {
+        film: FilmKind::Slide,
+        ..Default::default()
+    });
     // 2900/6 = 483 -> odd width; 8-bit exercises odd padding
-    let p = ScanParams { dpi: 483, bits: 8, frame: 3, focus: Focus::Keep, ..Default::default() };
+    let p = ScanParams {
+        dpi: 483,
+        bits: 8,
+        frame: 3,
+        focus: Focus::Keep,
+        ..Default::default()
+    };
     let raw = sc.scan(&p, &mut |_| true).unwrap();
     assert_eq!(raw.width % 2, 1);
     let (out, _) = process::process(&raw, &ProcessSettings::default());
@@ -77,7 +99,11 @@ fn eight_bit_odd_width_and_frames() {
 #[test]
 fn thumbnails_of_strip() {
     let mut sc = open(SimConfig::default());
-    let base = ScanParams { bits: 8, focus: Focus::Keep, ..Default::default() };
+    let base = ScanParams {
+        bits: 8,
+        focus: Focus::Keep,
+        ..Default::default()
+    };
     let th = ocs_core::workflow::thumbnails(&mut sc, &base, 145, &mut |_, _| true).unwrap();
     assert_eq!(th.len(), 6);
 }
@@ -85,8 +111,15 @@ fn thumbnails_of_strip() {
 #[test]
 fn detects_two_frames_on_simulated_strip() {
     // simulator strip with 2 exposed frames, the rest unexposed
-    let mut sc = open(SimConfig { frames: 6, exposed_frames: 2, ..Default::default() });
-    let base = ScanParams { focus: Focus::Keep, ..Default::default() };
+    let mut sc = open(SimConfig {
+        frames: 6,
+        exposed_frames: 2,
+        ..Default::default()
+    });
+    let base = ScanParams {
+        focus: Focus::Keep,
+        ..Default::default()
+    };
     let l = ocs_core::workflow::detect_strip(&mut sc, &base, true, &mut |_| true).unwrap();
     assert_eq!(l.frames.len(), 2, "{:?}", l.frames);
 }
@@ -95,27 +128,57 @@ fn detects_two_frames_on_simulated_strip() {
 fn picture_straddling_slots_is_scanned_completely() {
     use ocs_core::workflow;
     // pictures shifted by 17.5 mm: picture 2 spans the slot 2/3 boundary
-    let cfg = SimConfig { frames: 6, exposed_frames: 2, picture_shift: 2000, ..Default::default() };
-    let base = ScanParams { dpi: 290, bits: 12, focus: Focus::Keep, auto_exposure: AutoExposure::Off, ..Default::default() };
+    let cfg = SimConfig {
+        frames: 6,
+        exposed_frames: 2,
+        picture_shift: 2000,
+        ..Default::default()
+    };
+    let base = ScanParams {
+        dpi: 290,
+        bits: 12,
+        focus: Focus::Keep,
+        auto_exposure: AutoExposure::Off,
+        ..Default::default()
+    };
 
     let mut sc = open(cfg.clone());
     let layout = workflow::detect_strip(&mut sc, &base, true, &mut |_| true).unwrap();
     assert_eq!(layout.frames.len(), 2, "{:?}", layout.frames);
     let f = layout.frames[1];
     let pitch_mm = 4351.0 * 25.4 / 2900.0;
-    assert!(f.y0_mm < 2.0 * pitch_mm && f.y1_mm > 2.0 * pitch_mm, "picture 2 should straddle the boundary: {f:?}");
+    assert!(
+        f.y0_mm < 2.0 * pitch_mm && f.y1_mm > 2.0 * pitch_mm,
+        "picture 2 should straddle the boundary: {f:?}"
+    );
 
     // a single window stalls at the slot end...
-    let single = sc.scan(&workflow::params_for_detected(&base, &f, &sc.caps, 1.0), &mut |_| true).unwrap();
-    assert!(workflow::stalled_tail(&single) > 20, "single window should stall");
+    let single = sc
+        .scan(
+            &workflow::params_for_detected(&base, &f, &sc.caps, 1.0),
+            &mut |_| true,
+        )
+        .unwrap();
+    assert!(
+        workflow::stalled_tail(&single) > 20,
+        "single window should stall"
+    );
 
     // ...the span scan does not
     let stitched = workflow::scan_detected(&mut sc, &base, &f, 1.0, &mut |_| true).unwrap();
     let want_rows = ((f.length_mm() + 2.0) / 25.4 * 290.0).round() as i64;
-    assert!((stitched.height as i64 - want_rows).abs() <= 3, "{} rows, want {}", stitched.height, want_rows);
+    assert!(
+        (stitched.height as i64 - want_rows).abs() <= 3,
+        "{} rows, want {}",
+        stitched.height,
+        want_rows
+    );
 
     // compare with a scanner without the travel limit
-    let mut free = open(SimConfig { slot_travel_limit: false, ..cfg });
+    let mut free = open(SimConfig {
+        slot_travel_limit: false,
+        ..cfg
+    });
     let truth = workflow::scan_detected(&mut free, &base, &f, 1.0, &mut |_| true).unwrap();
     // flat rows at the end can only be genuine flat film, present in the truth as well
     assert!(workflow::stalled_tail(&stitched) <= workflow::stalled_tail(&truth) + 2);
@@ -134,22 +197,47 @@ fn picture_straddling_slots_is_scanned_completely() {
 fn overlapping_pieces_are_aligned() {
     use ocs_core::workflow;
     // film travels 0.6 mm past the slot end before stalling: the pieces overlap
-    let cfg = SimConfig { frames: 6, exposed_frames: 2, picture_shift: 2000, slot_overshoot: 70, ..Default::default() };
-    let base = ScanParams { dpi: 725, bits: 12, focus: Focus::Keep, auto_exposure: AutoExposure::Off, ..Default::default() };
+    let cfg = SimConfig {
+        frames: 6,
+        exposed_frames: 2,
+        picture_shift: 2000,
+        slot_overshoot: 70,
+        ..Default::default()
+    };
+    let base = ScanParams {
+        dpi: 725,
+        bits: 12,
+        focus: Focus::Keep,
+        auto_exposure: AutoExposure::Off,
+        ..Default::default()
+    };
     let mut sc = open(cfg.clone());
     let layout = workflow::detect_strip(&mut sc, &base, true, &mut |_| true).unwrap();
     let f = layout.frames[1];
     let stitched = workflow::scan_detected(&mut sc, &base, &f, 1.0, &mut |_| true).unwrap();
     // reference: one single window on a scanner without the travel limit
-    let mut free = open(SimConfig { slot_travel_limit: false, ..cfg });
+    let mut free = open(SimConfig {
+        slot_travel_limit: false,
+        ..cfg
+    });
     let p = workflow::params_for_detected(&base, &f, &free.caps, 1.0);
     let truth = free.scan(&p, &mut |_| true).unwrap();
     // same start; the single window is capped at the max window height
-    assert!(stitched.height >= truth.height, "{} vs {}", stitched.height, truth.height);
+    assert!(
+        stitched.height >= truth.height,
+        "{} vs {}",
+        stitched.height,
+        truth.height
+    );
     // the single window may start a few rows later (it is centred and height-capped):
     // find the constant offset first, then every row must match
     let row_err = |sy: u32, ty: u32| -> f64 {
-        stitched.row(sy).iter().zip(truth.row(ty)).map(|(a, b)| (*a as f64 - *b as f64).abs()).sum::<f64>()
+        stitched
+            .row(sy)
+            .iter()
+            .zip(truth.row(ty))
+            .map(|(a, b)| (*a as f64 - *b as f64).abs())
+            .sum::<f64>()
             / stitched.stride() as f64
             / 65535.0
     };
@@ -177,8 +265,21 @@ fn sideways_slot_shift_is_corrected() {
     use ocs_core::workflow;
     // pieces overlap (overshoot) AND land 8 px (2 rows at 725 dpi... here 2 columns) apart
     for overshoot in [70u32, 0] {
-        let cfg = SimConfig { frames: 6, exposed_frames: 2, picture_shift: 2000, slot_overshoot: overshoot, slot_x_jitter: 8, ..Default::default() };
-        let base = ScanParams { dpi: 725, bits: 12, focus: Focus::Keep, auto_exposure: AutoExposure::Off, ..Default::default() };
+        let cfg = SimConfig {
+            frames: 6,
+            exposed_frames: 2,
+            picture_shift: 2000,
+            slot_overshoot: overshoot,
+            slot_x_jitter: 8,
+            ..Default::default()
+        };
+        let base = ScanParams {
+            dpi: 725,
+            bits: 12,
+            focus: Focus::Keep,
+            auto_exposure: AutoExposure::Off,
+            ..Default::default()
+        };
         let mut sc = open(cfg.clone());
         let layout = workflow::detect_strip(&mut sc, &base, true, &mut |_| true).unwrap();
         let f = layout.frames[1];
@@ -199,6 +300,10 @@ fn sideways_slot_shift_is_corrected() {
                 best = (e, dx);
             }
         }
-        assert_eq!(best.1, 0, "sideways jump of {} columns left at the seam (overshoot {overshoot})", best.1);
+        assert_eq!(
+            best.1, 0,
+            "sideways jump of {} columns left at the seam (overshoot {overshoot})",
+            best.1
+        );
     }
 }

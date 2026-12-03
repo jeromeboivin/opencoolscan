@@ -24,7 +24,12 @@ pub enum DustMode {
 }
 
 impl DustMode {
-    pub const ALL: [DustMode; 4] = [DustMode::Off, DustMode::Fine, DustMode::Normal, DustMode::Strong];
+    pub const ALL: [DustMode; 4] = [
+        DustMode::Off,
+        DustMode::Fine,
+        DustMode::Normal,
+        DustMode::Strong,
+    ];
     pub fn label(&self) -> &'static str {
         match self {
             DustMode::Off => "Off",
@@ -78,6 +83,13 @@ pub struct ProcessSettings {
     pub gamma: f32,
     pub saturation: f32,
     pub curve: Curve,
+    /// Per-channel curves (R, G, B), applied after the master curve.
+    pub channel_curves: [Curve; 3],
+    /// Colour balance per channel (R, G, B), -1..1 (Nikon's ±100), 0 = neutral.
+    pub color_balance: [f32; 3],
+    /// LCH editor: lightness curve, chroma curve (input → output chroma) and hue curve
+    /// (input hue → output hue, both 0..1 = 0..360°).
+    pub lch: enhance::Lch,
     /// Unsharp mask amount (0 = off), radius in pixels, threshold.
     pub sharpen: f32,
     pub sharpen_radius: f32,
@@ -112,6 +124,9 @@ impl Default for ProcessSettings {
             gamma: 1.0,
             saturation: 1.0,
             curve: Curve::default(),
+            channel_curves: Default::default(),
+            color_balance: [0.0; 3],
+            lch: Default::default(),
             sharpen: 0.0,
             sharpen_radius: 1.0,
             sharpen_threshold: 0.01,
@@ -146,7 +161,8 @@ pub fn process(raw: &RawImage, s: &ProcessSettings) -> (RawImage, ProcessReport)
     // 1. infrared dust removal
     if let Some(params) = s.dust.params(raw.res_x) {
         if !raw.has_ir() {
-            rep.warnings.push("dust removal requested but the scan has no infrared channel".into());
+            rep.warnings
+                .push("dust removal requested but the scan has no infrared channel".into());
         } else if s.film.is_bw() && !s.dust_on_bw {
             rep.warnings.push(
                 "dust removal skipped: silver B&W film is opaque in infrared (enable 'dust on B&W' for chromogenic film)"
@@ -156,14 +172,24 @@ pub fn process(raw: &RawImage, s: &ProcessSettings) -> (RawImage, ProcessReport)
             rep.dust = Some(dust::remove_dust(&mut p, &params, false));
         }
     }
-    let ir = if p.channels() == 4 { Some(p.c.pop().unwrap()) } else { None };
+    let ir = if p.channels() == 4 {
+        Some(p.c.pop().unwrap())
+    } else {
+        None
+    };
 
     // 2. film rendering → linear positive
     match s.film {
         FilmType::ColorNegative | FilmType::BwNegative => {
             let base = s.film_base.unwrap_or_else(|| film::estimate_base(&p));
             rep.film_base = Some(base);
-            film::invert_negative(&mut p, Some(base), s.negative_clip, s.negative_white_clip, s.film == FilmType::BwNegative);
+            film::invert_negative(
+                &mut p,
+                Some(base),
+                s.negative_clip,
+                s.negative_white_clip,
+                s.film == FilmType::BwNegative,
+            );
         }
         FilmType::Positive | FilmType::BwPositive => {
             if s.auto_levels > 0.0 {
@@ -199,6 +225,9 @@ pub fn process(raw: &RawImage, s: &ProcessSettings) -> (RawImage, ProcessReport)
     enhance::reduce_grain(&mut p, s.grain, grain_sigma);
     enhance::shadow_highlight(&mut p, s.shadows, s.highlights);
     enhance::tone(&mut p, s.brightness, s.contrast, s.gamma, &s.curve);
+    enhance::channel_curves(&mut p, &s.channel_curves);
+    enhance::color_balance(&mut p, s.color_balance);
+    enhance::lch(&mut p, &s.lch);
     enhance::saturation(&mut p, s.saturation);
     enhance::unsharp_mask(&mut p, s.sharpen, s.sharpen_radius, s.sharpen_threshold);
 

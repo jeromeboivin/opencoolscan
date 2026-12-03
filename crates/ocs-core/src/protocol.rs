@@ -67,7 +67,11 @@ pub struct Sense {
 
 impl fmt::Display for Sense {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{:02x}-{:02x}-{:02x}-{:02x}", self.key, self.asc, self.ascq, self.extra)?;
+        write!(
+            f,
+            "{:02x}-{:02x}-{:02x}-{:02x}",
+            self.key, self.asc, self.ascq, self.extra
+        )?;
         if let Some(d) = self.describe() {
             write!(f, " ({d})")?;
         }
@@ -90,7 +94,12 @@ pub enum Status {
 
 impl Sense {
     pub fn from_status_bytes(b: &[u8; 8]) -> Self {
-        Sense { key: b[1] & 0x0f, asc: b[2], ascq: b[3], extra: b[4] }
+        Sense {
+            key: b[1] & 0x0f,
+            asc: b[2],
+            ascq: b[3],
+            extra: b[4],
+        }
     }
 
     pub fn status(&self) -> Status {
@@ -141,11 +150,14 @@ pub struct Packet {
 
 impl Packet {
     pub fn new() -> Self {
-        Packet { bytes: Vec::with_capacity(64) }
+        Packet {
+            bytes: Vec::with_capacity(64),
+        }
     }
     pub fn hex(mut self, s: &str) -> Self {
         for tok in s.split_whitespace() {
-            self.bytes.push(u8::from_str_radix(tok, 16).expect("bad hex literal"));
+            self.bytes
+                .push(u8::from_str_radix(tok, 16).expect("bad hex literal"));
         }
         self
     }
@@ -236,7 +248,10 @@ impl Model {
     /// (Nikon Scan only exposes it for LS-50/5000/4000/8000), so OpenCoolScan
     /// falls back to host-side multi-pass averaging there.
     pub fn hw_multisample(&self) -> bool {
-        matches!(self, Model::Ls50 | Model::Ls5000 | Model::Ls4000 | Model::Ls8000)
+        matches!(
+            self,
+            Model::Ls50 | Model::Ls5000 | Model::Ls4000 | Model::Ls8000
+        )
     }
 }
 
@@ -254,7 +269,11 @@ impl Inquiry {
             return None;
         }
         let s = |r: std::ops::Range<usize>| String::from_utf8_lossy(&d[r]).trim_end().to_string();
-        Some(Inquiry { vendor: s(8..16), product: s(16..32), revision: s(32..36) })
+        Some(Inquiry {
+            vendor: s(8..16),
+            product: s(16..32),
+            revision: s(32..36),
+        })
     }
 }
 
@@ -382,7 +401,11 @@ impl Window {
             .u8(if self.samples <= 1 { 0x02 } else { 0x10 })
             .u8(0x02)
             .u8(0xff);
-        p = if self.color == COLOR_IR { p.zeros(4) } else { p.be32(self.exposure) };
+        p = if self.color == COLOR_IR {
+            p.zeros(4)
+        } else {
+            p.be32(self.exposure)
+        };
         let v = p.build();
         debug_assert_eq!(v.len(), WINDOW_DATA_LEN);
         v
@@ -430,7 +453,16 @@ pub mod cmd {
 
     /// Inquiry of a vital product data page. Use `alloc = 4` first to learn the size.
     pub fn inquiry_page(page: u8, alloc: u8) -> (Vec<u8>, usize) {
-        (Packet::new().hex("12 01").u8(page).hex("00").u8(alloc).hex("00").build(), alloc as usize)
+        (
+            Packet::new()
+                .hex("12 01")
+                .u8(page)
+                .hex("00")
+                .u8(alloc)
+                .hex("00")
+                .build(),
+            alloc as usize,
+        )
     }
 
     pub fn mode_select(res_x_max: u16) -> Vec<u8> {
@@ -457,19 +489,37 @@ pub mod cmd {
 
     /// Vendor operation with 13 zero parameter bytes (load, eject).
     pub fn vendor_simple(sub: u8) -> Vec<u8> {
-        Packet::new().hex("e0 00").u8(sub).hex("00 00 00 00 00 0d 00").zeros(13).build()
+        Packet::new()
+            .hex("e0 00")
+            .u8(sub)
+            .hex("00 00 00 00 00 0d 00")
+            .zeros(13)
+            .build()
     }
 
     pub fn set_focus(pos: u32) -> Vec<u8> {
-        Packet::new().hex("e0 00 c1 00 00 00 00 00 09 00").u8(0).be32(pos).zeros(4).build()
+        Packet::new()
+            .hex("e0 00 c1 00 00 00 00 00 09 00")
+            .u8(0)
+            .be32(pos)
+            .zeros(4)
+            .build()
     }
 
     pub fn autofocus(x: u32, y: u32) -> Vec<u8> {
-        Packet::new().hex("e0 00 a0 00 00 00 00 00 09 00").u8(0).be32(x).be32(y).build()
+        Packet::new()
+            .hex("e0 00 a0 00 00 00 00 00 09 00")
+            .u8(0)
+            .be32(x)
+            .be32(y)
+            .build()
     }
 
     pub fn read_focus() -> (Vec<u8>, usize) {
-        (Packet::new().hex("e1 00 c1 00 00 00 00 00 0d 00").build(), 13)
+        (
+            Packet::new().hex("e1 00 c1 00 00 00 00 00 0d 00").build(),
+            13,
+        )
     }
 
     pub fn set_window(model: Model, w: &Window) -> Vec<u8> {
@@ -482,12 +532,24 @@ pub mod cmd {
     }
 
     pub fn get_window(color: u8) -> (Vec<u8>, usize) {
-        (Packet::new().hex("25 01 00 00 00").u8(color).hex("00 00 3a 00").build(), WINDOW_DATA_LEN)
+        (
+            Packet::new()
+                .hex("25 01 00 00 00")
+                .u8(color)
+                .hex("00 00 3a 00")
+                .build(),
+            WINDOW_DATA_LEN,
+        )
     }
 
     /// SEND LUT for one colour: 16-bit big endian entries.
     pub fn send_lut(color: u8, lut: &[u16]) -> Vec<u8> {
-        let mut p = Packet::new().hex("2a 00 03 00").u8(color).u8(1).be24((lut.len() * 2) as u32).u8(0);
+        let mut p = Packet::new()
+            .hex("2a 00 03 00")
+            .u8(color)
+            .u8(1)
+            .be24((lut.len() * 2) as u32)
+            .u8(0);
         for &e in lut {
             p = p.be16(e);
         }
@@ -516,13 +578,24 @@ pub mod cmd {
 
     /// SCAN with the list of colours to acquire (sent as data-out).
     pub fn scan(colors: &[u8]) -> Vec<u8> {
-        let mut v = Packet::new().hex("1b 00 00 00").u8(colors.len() as u8).u8(0).build();
+        let mut v = Packet::new()
+            .hex("1b 00 00 00")
+            .u8(colors.len() as u8)
+            .u8(0)
+            .build();
         v.extend_from_slice(colors);
         v
     }
 
     pub fn read(len: u32) -> (Vec<u8>, usize) {
-        (Packet::new().hex("28 00 00 00 00 00").be24(len).u8(0).build(), len as usize)
+        (
+            Packet::new()
+                .hex("28 00 00 00 00 00")
+                .be24(len)
+                .u8(0)
+                .build(),
+            len as usize,
+        )
     }
 }
 

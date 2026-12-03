@@ -134,56 +134,76 @@ fn transpose_b(v: &[bool], w: usize, h: usize) -> Vec<bool> {
 /// Robust local noise σ map: RMS of the high-pass residual (pixel - 3x3 mean), smoothed.
 fn noise_map(l: &[f32], w: usize, h: usize) -> Vec<f32> {
     let m3 = box_blur(l, w, h, 1);
-    let sq: Vec<f32> = l.par_iter().zip(m3.par_iter()).map(|(&a, &b)| (a - b) * (a - b)).collect();
+    let sq: Vec<f32> = l
+        .par_iter()
+        .zip(m3.par_iter())
+        .map(|(&a, &b)| (a - b) * (a - b))
+        .collect();
     let r = (w.min(h) / 64).clamp(8, 32);
     let ms = box_blur(&sq, w, h, r);
     // residual of 3x3 mean underestimates σ by ~sqrt(8/9); scale up a little, floor for flat areas.
-    ms.par_iter().map(|&v| v.max(0.0).sqrt() * 1.12 + 2e-3).collect()
+    ms.par_iter()
+        .map(|&v| v.max(0.0).sqrt() * 1.12 + 2e-3)
+        .collect()
 }
 
 /// Signed thin-line response per pixel (positive = bright line), for vertical lines.
 /// Returns (bright_response, dark_response) as z-scores.
-fn line_response(l: &[f32], sigma: &[f32], w: usize, h: usize, max_width: usize) -> (Vec<f32>, Vec<f32>) {
+fn line_response(
+    l: &[f32],
+    sigma: &[f32],
+    w: usize,
+    h: usize,
+    max_width: usize,
+) -> (Vec<f32>, Vec<f32>) {
     let hw_max = (max_width.saturating_sub(1) / 2).min(3);
     let mut zb = vec![0.0f32; w * h];
     let mut zd = vec![0.0f32; w * h];
-    zb.par_chunks_mut(w).zip(zd.par_chunks_mut(w)).enumerate().for_each(|(y, (rb, rd))| {
-        let row = &l[y * w..(y + 1) * w];
-        // prefix sums for O(1) window means
-        let mut ps = vec![0.0f64; w + 1];
-        for x in 0..w {
-            ps[x + 1] = ps[x] + row[x] as f64;
-        }
-        let mean = |a: isize, b: isize| -> f32 {
-            let a = a.clamp(0, w as isize - 1) as usize;
-            let b = b.clamp(0, w as isize - 1) as usize;
-            ((ps[b + 1] - ps[a]) / (b + 1 - a) as f64) as f32
-        };
-        for x in 0..w {
-            let xi = x as isize;
-            let mut best_b = f32::MIN;
-            let mut best_d = f32::MIN;
-            for hh in 0..=hw_max as isize {
-                let c = mean(xi - hh, xi + hh);
-                let gap = 2 + hh / 2;
-                let lft = mean(xi - hh - gap - 2, xi - hh - gap);
-                let rgt = mean(xi + hh + gap, xi + hh + gap + 2);
-                best_b = best_b.max(c - lft.max(rgt));
-                best_d = best_d.max(lft.min(rgt) - c);
+    zb.par_chunks_mut(w)
+        .zip(zd.par_chunks_mut(w))
+        .enumerate()
+        .for_each(|(y, (rb, rd))| {
+            let row = &l[y * w..(y + 1) * w];
+            // prefix sums for O(1) window means
+            let mut ps = vec![0.0f64; w + 1];
+            for x in 0..w {
+                ps[x + 1] = ps[x] + row[x] as f64;
             }
-            let s = sigma[y * w + x];
-            let (b, d) = (best_b / s, best_d / s);
-            rb[x] = if b.is_finite() { b } else { 0.0 };
-            rd[x] = if d.is_finite() { d } else { 0.0 };
-        }
-    });
+            let mean = |a: isize, b: isize| -> f32 {
+                let a = a.clamp(0, w as isize - 1) as usize;
+                let b = b.clamp(0, w as isize - 1) as usize;
+                ((ps[b + 1] - ps[a]) / (b + 1 - a) as f64) as f32
+            };
+            for x in 0..w {
+                let xi = x as isize;
+                let mut best_b = f32::MIN;
+                let mut best_d = f32::MIN;
+                for hh in 0..=hw_max as isize {
+                    let c = mean(xi - hh, xi + hh);
+                    let gap = 2 + hh / 2;
+                    let lft = mean(xi - hh - gap - 2, xi - hh - gap);
+                    let rgt = mean(xi + hh + gap, xi + hh + gap + 2);
+                    best_b = best_b.max(c - lft.max(rgt));
+                    best_d = best_d.max(lft.min(rgt) - c);
+                }
+                let s = sigma[y * w + x];
+                let (b, d) = (best_b / s, best_d / s);
+                rb[x] = if b.is_finite() { b } else { 0.0 };
+                rd[x] = if d.is_finite() { d } else { 0.0 };
+            }
+        });
     (zb, zd)
 }
 
 /// Median and MAD-based σ of a sample of values.
 fn robust_stats(v: &[f32]) -> (f32, f32) {
     let step = (v.len() / 400_000).max(1);
-    let mut s: Vec<f32> = v.iter().step_by(step).copied().filter(|x| x.is_finite()).collect();
+    let mut s: Vec<f32> = v
+        .iter()
+        .step_by(step)
+        .copied()
+        .filter(|x| x.is_finite())
+        .collect();
     if s.is_empty() {
         return (0.0, 1.0);
     }
@@ -228,8 +248,16 @@ fn detect_vertical(z: &[f32], w: usize, h: usize, p: &ScratchParams) -> (Vec<boo
         let zeros = zi.iter().filter(|&&v| v == 0.0).count();
         let nonfinite = zi.iter().filter(|v| !v.is_finite()).count();
         let zr = z.iter().filter(|&&v| v == 0.0).count();
-        let mean = zi.iter().filter(|v| v.is_finite()).map(|&v| v as f64).sum::<f64>() / zi.len() as f64;
-        log::debug!("zi: n {} zeros {zeros} nonfinite {nonfinite} mean {mean:.3}; z zeros {zr}", zi.len());
+        let mean = zi
+            .iter()
+            .filter(|v| v.is_finite())
+            .map(|&v| v as f64)
+            .sum::<f64>()
+            / zi.len() as f64;
+        log::debug!(
+            "zi: n {} zeros {zeros} nonfinite {nonfinite} mean {mean:.3}; z zeros {zr}",
+            zi.len()
+        );
     }
     let hi = med + p.sensitivity * sd;
     let lo = med + (p.sensitivity * 0.5).max(2.0) * sd;
@@ -246,8 +274,14 @@ fn detect_vertical(z: &[f32], w: usize, h: usize, p: &ScratchParams) -> (Vec<boo
         })
         .collect();
     let lm_near = dilate_h(&lm, w, h, 1);
-    let cand: Vec<bool> = (0..w * h).into_par_iter().map(|i| zi[i] > lo && lm_near[i]).collect();
-    let seed: Vec<bool> = (0..w * h).into_par_iter().map(|i| zi[i] > hi && lm[i]).collect();
+    let cand: Vec<bool> = (0..w * h)
+        .into_par_iter()
+        .map(|i| zi[i] > lo && lm_near[i])
+        .collect();
+    let seed: Vec<bool> = (0..w * h)
+        .into_par_iter()
+        .map(|i| zi[i] > hi && lm[i])
+        .collect();
 
     // 4. connected components (8-connected) with seeds and length filter
     let (labels, n) = label(&cand, w, h);
@@ -269,7 +303,8 @@ fn detect_vertical(z: &[f32], w: usize, h: usize, p: &ScratchParams) -> (Vec<boo
         xmax[l] = xmax[l].max(x);
     }
     // Per-row peak of each component: the scratch centre in that row.
-    let mut peaks: std::collections::HashMap<(u32, usize), (f32, usize)> = std::collections::HashMap::new();
+    let mut peaks: std::collections::HashMap<(u32, usize), (f32, usize)> =
+        std::collections::HashMap::new();
     for i in 0..w * h {
         let l = labels[i];
         if l == 0 {
@@ -475,8 +510,14 @@ fn repair_rows(plane: &mut [f32], mask: &[bool], w: usize, h: usize) {
             let b = x - 1; // inclusive
             let n = b + 1 - a;
             // anchors: mean of up to 3 clean pixels on each side
-            let left: Vec<f32> = (a.saturating_sub(3)..a).filter(|&i| !m[i]).map(|i| s[i]).collect();
-            let right: Vec<f32> = ((b + 1)..(b + 4).min(w)).filter(|&i| !m[i]).map(|i| s[i]).collect();
+            let left: Vec<f32> = (a.saturating_sub(3)..a)
+                .filter(|&i| !m[i])
+                .map(|i| s[i])
+                .collect();
+            let right: Vec<f32> = ((b + 1)..(b + 4).min(w))
+                .filter(|&i| !m[i])
+                .map(|i| s[i])
+                .collect();
             let avg = |v: &Vec<f32>| v.iter().sum::<f32>() / v.len().max(1) as f32;
             let (la, rb) = match (left.is_empty(), right.is_empty()) {
                 (false, false) => (avg(&left), avg(&right)),
@@ -515,7 +556,11 @@ fn repair_rows(plane: &mut [f32], mask: &[bool], w: usize, h: usize) {
                 let base = la * (1.0 - t) + rb * t;
                 // grain donor: a clean pixel n+2 away, alternating sides
                 let off = n + 2;
-                let cand = if k % 2 == 0 { [xx.checked_sub(off), Some(xx + off)] } else { [Some(xx + off), xx.checked_sub(off)] };
+                let cand = if k % 2 == 0 {
+                    [xx.checked_sub(off), Some(xx + off)]
+                } else {
+                    [Some(xx + off), xx.checked_sub(off)]
+                };
                 let donor = cand.into_iter().flatten().find(|&d| d < w && !m[d]);
                 let grain = donor.map(|d| s[d] - sm[d]).unwrap_or(0.0);
                 row[xx] = base + grain;
@@ -527,7 +572,14 @@ fn repair_rows(plane: &mut [f32], mask: &[bool], w: usize, h: usize) {
 /// Small blob ("spot") detection. A spot must deviate from its surroundings on
 /// all four sides (left, right, above, below) — thin lines and edges, which only
 /// differ across one axis, are rejected.
-fn detect_spots(l: &[f32], sigma: &[f32], w: usize, h: usize, p: &ScratchParams, exclude: &[bool]) -> (Vec<bool>, usize) {
+fn detect_spots(
+    l: &[f32],
+    sigma: &[f32],
+    w: usize,
+    h: usize,
+    p: &ScratchParams,
+    exclude: &[bool],
+) -> (Vec<bool>, usize) {
     let r = p.spot_size.max(2);
     let pol = p.polarity;
     let thr = p.spot_threshold;
@@ -662,7 +714,9 @@ mod tests {
         let mut s = 12345u64;
         for y in 0..h {
             for x in 0..w {
-                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                s = s
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
                 let n = ((s >> 33) as f32 / (1u64 << 31) as f32 - 0.5) * 0.12;
                 // vertical edge at x=100 (real structure) + noise
                 let base = if x < 100 { 0.3 } else { 0.6 };
@@ -683,11 +737,17 @@ mod tests {
                 p.c[0][y * w + x] += 0.25;
             }
         }
-        let params = ScratchParams { sensitivity: 6.0, ..Default::default() };
+        let params = ScratchParams {
+            sensitivity: 6.0,
+            ..Default::default()
+        };
         let (rep, mask) = remove_scratches(&mut p, &params);
         assert!(rep.scratches >= 1, "{rep:?}");
         // edge at x=100 must not be masked
-        assert!((0..h).all(|y| !mask[y * w + 100] && !mask[y * w + 99]), "edge detected as scratch");
+        assert!(
+            (0..h).all(|y| !mask[y * w + 100] && !mask[y * w + 99]),
+            "edge detected as scratch"
+        );
         // the repaired scratch should be close to the original level
         let mut err = 0.0;
         for y in 60..240 {
@@ -709,7 +769,9 @@ mod equivalence {
         let mut s = 99u64;
         for y in 0..h {
             for x in 0..w {
-                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                s = s
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
                 let n = ((s >> 33) as f32 / (1u64 << 31) as f32 - 0.5) * 0.1;
                 let mut v = 0.4 + n + 0.2 * (x as f32 / w as f32);
                 if (x == 40 || x == 41) && y > 20 && y < 200 {
@@ -718,9 +780,16 @@ mod equivalence {
                 p.c[0][y * w + x] = v;
             }
         }
-        let pt = Planes { width: h, height: w, c: vec![transpose(&p.c[0], w, h)] };
+        let pt = Planes {
+            width: h,
+            height: w,
+            c: vec![transpose(&p.c[0], w, h)],
+        };
         let pv = ScratchParams::default();
-        let ph = ScratchParams { direction: Direction::Horizontal, ..pv };
+        let ph = ScratchParams {
+            direction: Direction::Horizontal,
+            ..pv
+        };
         let (mv, _, rv) = detect(&p, &pv);
         let (mh, _, rh) = detect(&pt, &ph);
         let mh_back = transpose_b(&mh, h, w);

@@ -32,7 +32,14 @@ pub enum GapLook {
     Dark,
 }
 
-fn profile(img: &Planes, along_y: bool, x0: usize, x1: usize, y0: usize, y1: usize) -> (Vec<f32>, Vec<f32>) {
+fn profile(
+    img: &Planes,
+    along_y: bool,
+    x0: usize,
+    x1: usize,
+    y0: usize,
+    y1: usize,
+) -> (Vec<f32>, Vec<f32>) {
     let l = img.luma();
     let w = img.width;
     let n = if along_y { y1 - y0 } else { x1 - x0 };
@@ -90,7 +97,11 @@ fn otsu(v: &[f32]) -> f32 {
         hist[(x.clamp(0.0, 1.0) * 255.0) as usize] += 1;
     }
     let total = v.len() as f64;
-    let sum_all: f64 = hist.iter().enumerate().map(|(i, &c)| i as f64 * c as f64).sum();
+    let sum_all: f64 = hist
+        .iter()
+        .enumerate()
+        .map(|(i, &c)| i as f64 * c as f64)
+        .sum();
     let (mut wb, mut sb, mut best, mut thr) = (0.0, 0.0, -1.0, 0usize);
     for (i, &c) in hist.iter().enumerate() {
         wb += c as f64;
@@ -138,7 +149,12 @@ fn runs(flags: &[bool]) -> Vec<(usize, usize)> {
 pub fn detect_frames(img: &Planes, look: GapLook, expected_len: Option<f32>) -> Vec<FrameRect> {
     let (w, h) = (img.width, img.height);
     if w < 8 || h < 8 {
-        return vec![FrameRect { x0: 0, y0: 0, x1: w, y1: h }];
+        return vec![FrameRect {
+            x0: 0,
+            y0: 0,
+            x1: w,
+            y1: h,
+        }];
     }
     // Ignore the outer 10% across the film (sprocket holes / holder edges).
     let mx = w / 10;
@@ -167,7 +183,12 @@ pub fn detect_frames(img: &Planes, look: GapLook, expected_len: Option<f32>) -> 
         }
     }
     if frames.is_empty() {
-        frames.push(FrameRect { x0: 0, y0: 0, x1: w, y1: h });
+        frames.push(FrameRect {
+            x0: 0,
+            y0: 0,
+            x1: w,
+            y1: h,
+        });
     }
     frames
 }
@@ -198,7 +219,11 @@ mod tests {
             for x in 0..w {
                 // gaps (bright base) at 0..10, 110..120, 220..230, 320..330
                 let in_gap = y % 110 < 10;
-                let v = if in_gap { 0.9 } else { 0.2 + 0.3 * (((x * 7 + y * 13) % 17) as f32 / 17.0) };
+                let v = if in_gap {
+                    0.9
+                } else {
+                    0.2 + 0.3 * (((x * 7 + y * 13) % 17) as f32 / 17.0)
+                };
                 for c in 0..3 {
                     p.c[c][y * w + x] = v;
                 }
@@ -245,7 +270,17 @@ pub fn classify_profile(mean: &[f32], sd: &[f32], negative: bool) -> Vec<Content
 
 /// Fraction of each row (along_y) / column whose luminance lies within ±`tol`
 /// (relative) of `level`, over the given span.
-fn near_level_fraction(l: &[f32], w: usize, along_y: bool, a0: usize, a1: usize, b0: usize, b1: usize, level: f32, tol: f32) -> Vec<f32> {
+fn near_level_fraction(
+    l: &[f32],
+    w: usize,
+    along_y: bool,
+    a0: usize,
+    a1: usize,
+    b0: usize,
+    b1: usize,
+    level: f32,
+    tol: f32,
+) -> Vec<f32> {
     let n = if along_y { b1 - b0 } else { a1 - a0 };
     (0..n)
         .map(|k| {
@@ -304,10 +339,17 @@ fn blank_level(mean: &[f32], sd: &[f32], negative: bool) -> f32 {
         pop.iter()
             .filter(|c| c.0 < 0.97 || pop.len() == 1) // open holder saturates the sensor
             .map(|c| c.0)
-            .fold(None, |acc: Option<f32>, v| Some(acc.map_or(v, |a| a.max(v))))
+            .fold(None, |acc: Option<f32>, v| {
+                Some(acc.map_or(v, |a| a.max(v)))
+            })
             .unwrap_or(mmax)
     } else {
-        pop.iter().map(|c| c.0).fold(None, |acc: Option<f32>, v| Some(acc.map_or(v, |a| a.min(v)))).unwrap_or(0.03 * mmax)
+        pop.iter()
+            .map(|c| c.0)
+            .fold(None, |acc: Option<f32>, v| {
+                Some(acc.map_or(v, |a| a.min(v)))
+            })
+            .unwrap_or(0.03 * mmax)
     }
 }
 
@@ -319,7 +361,11 @@ pub fn along_film_score(img: &Planes, span: (usize, usize)) -> Vec<f32> {
     let l = img.luma();
     let raw: Vec<f32> = (0..h)
         .map(|y| {
-            let yn = if y + 1 < h { y + 1 } else { y.saturating_sub(1) };
+            let yn = if y + 1 < h {
+                y + 1
+            } else {
+                y.saturating_sub(1)
+            };
             let (mut d, mut m) = (0.0f64, 0.0f64);
             for x in span.0..span.1 {
                 d += (l[y * w + x] - l[yn * w + x]).abs() as f64;
@@ -340,10 +386,19 @@ pub fn along_film_score(img: &Planes, span: (usize, usize)) -> Vec<f32> {
 }
 
 /// Per row/column "picture-ness" in 0..1 (1 - fraction of pixels at the blank-film level).
-pub fn picture_score(img: &Planes, negative: bool, along_y: bool, span: (usize, usize)) -> Vec<f32> {
+pub fn picture_score(
+    img: &Planes,
+    negative: bool,
+    along_y: bool,
+    span: (usize, usize),
+) -> Vec<f32> {
     let (w, h) = (img.width, img.height);
     let l = img.luma();
-    let (mean, sd) = if along_y { profile(img, true, span.0, span.1, 0, h) } else { profile(img, false, 0, w, span.0, span.1) };
+    let (mean, sd) = if along_y {
+        profile(img, true, span.0, span.1, 0, h)
+    } else {
+        profile(img, false, 0, w, span.0, span.1)
+    };
     let blank = blank_level(&mean, &sd, negative);
     let mmax = quantile(&mean, 0.995).max(1e-4);
     let frac = if along_y {
@@ -356,16 +411,25 @@ pub fn picture_score(img: &Planes, negative: bool, along_y: bool, span: (usize, 
     mean.iter()
         .zip(&frac)
         .zip(&sd)
-        .map(|((&m, &f), &s)| if m < 0.03 * mmax { 0.0 } else { (1.0 - f) * (s / (m + 1e-3) / 0.15).min(1.0) })
+        .map(|((&m, &f), &s)| {
+            if m < 0.03 * mmax {
+                0.0
+            } else {
+                (1.0 - f) * (s / (m + 1e-3) / 0.15).min(1.0)
+            }
+        })
         .collect()
 }
-
 
 /// Classify every row (along_y) or column of a raw film scan.
 pub fn classify(img: &Planes, negative: bool, along_y: bool, span: (usize, usize)) -> Vec<Content> {
     let (w, h) = (img.width, img.height);
     let l = img.luma();
-    let (mean, sd) = if along_y { profile(img, true, span.0, span.1, 0, h) } else { profile(img, false, 0, w, span.0, span.1) };
+    let (mean, sd) = if along_y {
+        profile(img, true, span.0, span.1, 0, h)
+    } else {
+        profile(img, false, 0, w, span.0, span.1)
+    };
     let mmax = quantile(&mean, 0.995).max(1e-4);
     let blank = blank_level(&mean, &sd, negative);
     log::debug!("classify: blank level {blank:.3} (max {mmax:.3})");
@@ -451,7 +515,14 @@ pub fn find_pictures(img: &Planes, negative: bool, frame_len: f32) -> Vec<Pictur
     let mx = w / 5;
     let cls = classify(img, negative, true, (mx, w - mx));
     if std::env::var_os("OCS_DEBUG_FRAMES").is_some() {
-        let line: String = cls.iter().map(|c| match c { Content::Opaque => '#', Content::Blank => '.', Content::Picture => 'P' }).collect();
+        let line: String = cls
+            .iter()
+            .map(|c| match c {
+                Content::Opaque => '#',
+                Content::Blank => '.',
+                Content::Picture => 'P',
+            })
+            .collect();
         eprintln!("{line}");
     }
     log::debug!(
@@ -463,7 +534,11 @@ pub fn find_pictures(img: &Planes, negative: bool, frame_len: f32) -> Vec<Pictur
     );
     let pic: Vec<bool> = cls.iter().map(|c| *c == Content::Picture).collect();
     let px_per_mm = frame_len / 36.0;
-    let pic = clean_runs(pic, (px_per_mm * 0.6).max(1.0) as usize, (px_per_mm * 4.0).max(2.0) as usize);
+    let pic = clean_runs(
+        pic,
+        (px_per_mm * 0.6).max(1.0) as usize,
+        (px_per_mm * 4.0).max(2.0) as usize,
+    );
     let score = along_film_score(img, (mx, w - mx));
     let flen = frame_len.round() as usize;
     let mut out = vec![];
@@ -473,7 +548,11 @@ pub fn find_pictures(img: &Planes, negative: bool, frame_len: f32) -> Vec<Pictur
             continue;
         }
         // adjacent frames without a visible gap: split by the nominal length
-        let pieces = if len > frame_len * 1.6 { (len / frame_len).round().max(1.0) as usize } else { 1 };
+        let pieces = if len > frame_len * 1.6 {
+            (len / frame_len).round().max(1.0) as usize
+        } else {
+            1
+        };
         let step = len / pieces as f32;
         for k in 0..pieces {
             let mut y0 = a + (k as f32 * step) as usize;
@@ -491,7 +570,10 @@ pub fn find_pictures(img: &Planes, negative: bool, frame_len: f32) -> Vec<Pictur
                 y1 = y0 + flen;
             }
             let (x0, x1) = picture_x(img, negative, y0, y1);
-            out.push(Picture { rect: FrameRect { x0, y0, x1, y1 }, truncated: y0 == 0 || y1 >= h });
+            out.push(Picture {
+                rect: FrameRect { x0, y0, x1, y1 },
+                truncated: y0 == 0 || y1 >= h,
+            });
         }
     }
     out
@@ -526,12 +608,18 @@ mod strip_tests {
         let mut s = 7u64;
         for y in 0..h {
             for x in 0..w {
-                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                s = s
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
                 let n = ((s >> 33) as f32 / (1u64 << 31) as f32 - 0.5) * 0.02;
                 let v = if y < 20 || y > 700 {
                     0.005 // holder
                 } else if (40..168).contains(&y) || (178..306).contains(&y) {
-                    if x < 8 || x > 82 { 0.9 } else { 0.2 + 0.3 * (((x * 7 + y * 3) % 23) as f32 / 23.0) }
+                    if x < 8 || x > 82 {
+                        0.9
+                    } else {
+                        0.2 + 0.3 * (((x * 7 + y * 3) % 23) as f32 / 23.0)
+                    }
                 } else {
                     0.9 // clear base
                 };
@@ -542,7 +630,10 @@ mod strip_tests {
         }
         let f = find_pictures(&p, true, 128.0);
         assert_eq!(f.len(), 2, "{f:?}");
-        assert!((f[0].rect.y0 as i32 - 40).abs() <= 2 && (f[0].rect.y1 as i32 - 168).abs() <= 2, "{f:?}");
+        assert!(
+            (f[0].rect.y0 as i32 - 40).abs() <= 2 && (f[0].rect.y1 as i32 - 168).abs() <= 2,
+            "{f:?}"
+        );
         assert!((f[1].rect.y0 as i32 - 178).abs() <= 2, "{f:?}");
         assert!(f[0].rect.x0 >= 7 && f[0].rect.x1 <= 84, "{f:?}");
     }

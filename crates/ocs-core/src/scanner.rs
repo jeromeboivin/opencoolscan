@@ -8,8 +8,8 @@ use log::{debug, info, warn};
 use crate::error::{Error, Result};
 use crate::image::RawImage;
 use crate::protocol::{
-    cmd, Capabilities, Inquiry, Model, ScanKind, Sense, Status, Window, COLOR_BLUE, COLOR_GREEN, COLOR_IR,
-    COLOR_RED,
+    cmd, Capabilities, Inquiry, Model, ScanKind, Sense, Status, Window, COLOR_BLUE, COLOR_GREEN,
+    COLOR_IR, COLOR_RED,
 };
 use crate::transport::Transport;
 
@@ -21,21 +21,35 @@ pub struct Exposure {
     pub r: f64,
     pub g: f64,
     pub b: f64,
+    /// Analog gain per colour (R, G, B; 1.0 = neutral), applied on top of the exposure
+    /// and *after* auto-exposure, like Nikon Scan's "Analog Gain" palette.
+    #[serde(default = "unity_gain")]
+    pub gain: [f64; 3],
+}
+
+fn unity_gain() -> [f64; 3] {
+    [1.0; 3]
 }
 
 impl Default for Exposure {
     fn default() -> Self {
         // coolscan3 defaults
-        Exposure { multiplier: 1.0, r: 1200.0, g: 1200.0, b: 1000.0 }
+        Exposure {
+            multiplier: 1.0,
+            r: 1200.0,
+            g: 1200.0,
+            b: 1000.0,
+            gain: unity_gain(),
+        }
     }
 }
 
 impl Exposure {
     fn device(&self, color: u8) -> u32 {
         let v = match color {
-            COLOR_RED => self.r,
-            COLOR_GREEN => self.g,
-            COLOR_BLUE => self.b,
+            COLOR_RED => self.r * self.gain[0],
+            COLOR_GREEN => self.g * self.gain[1],
+            COLOR_BLUE => self.b * self.gain[2],
             _ => 0.0,
         };
         ((v * self.multiplier * 100.0).round() as u32).max(1)
@@ -169,7 +183,11 @@ impl Scanner {
     pub fn open(t: Box<dyn Transport>) -> Result<Self> {
         let mut s = Scanner {
             t,
-            inquiry: Inquiry { vendor: String::new(), product: String::new(), revision: String::new() },
+            inquiry: Inquiry {
+                vendor: String::new(),
+                product: String::new(),
+                revision: String::new(),
+            },
             model: Model::Ls40,
             caps: Capabilities::parse(&[0u8; 0x60]).unwrap(),
             focus_position: 0,
@@ -183,10 +201,15 @@ impl Scanner {
         }
         let (c, n) = cmd::inquiry_std();
         let r = s.t.command(&c, n)?;
-        s.inquiry = Inquiry::parse(&r.data).ok_or_else(|| Error::Protocol("short INQUIRY".into()))?;
-        info!("found {} {} rev {}", s.inquiry.vendor, s.inquiry.product, s.inquiry.revision);
-        s.model = Model::from_product(&s.inquiry.product)
-            .ok_or_else(|| Error::Unsupported(format!("{} {}", s.inquiry.vendor, s.inquiry.product)))?;
+        s.inquiry =
+            Inquiry::parse(&r.data).ok_or_else(|| Error::Protocol("short INQUIRY".into()))?;
+        info!(
+            "found {} {} rev {}",
+            s.inquiry.vendor, s.inquiry.product, s.inquiry.revision
+        );
+        s.model = Model::from_product(&s.inquiry.product).ok_or_else(|| {
+            Error::Unsupported(format!("{} {}", s.inquiry.vendor, s.inquiry.product))
+        })?;
         s.refresh_capabilities()?;
         s.wait_ready(true)?;
         s.check(cmd::mode_select(s.caps.res_x_max as u16), 0)?;
@@ -208,8 +231,9 @@ impl Scanner {
         self.wait_ready(true)?;
         let (c, n) = cmd::inquiry_page(0xc1, size.min(255) as u8);
         let r = self.t.command(&c, n)?;
-        self.caps = Capabilities::parse(&r.data)
-            .ok_or_else(|| Error::Protocol(format!("page C1 too short ({} bytes)", r.data.len())))?;
+        self.caps = Capabilities::parse(&r.data).ok_or_else(|| {
+            Error::Protocol(format!("page C1 too short ({} bytes)", r.data.len()))
+        })?;
         debug!("capabilities: {:?}", self.caps);
         Ok(())
     }
@@ -315,7 +339,8 @@ impl Scanner {
         let res_x = caps.res_x_max / pitch_x;
         let res_y = caps.res_y_max / pitch_y;
 
-        let (mut x0, mut y0, mut x1, mut y1) = (0u32, 0u32, caps.boundary_x - 1, caps.boundary_y - 1);
+        let (mut x0, mut y0, mut x1, mut y1) =
+            (0u32, 0u32, caps.boundary_x - 1, caps.boundary_y - 1);
         let _ = (&mut y0, &mut y1);
         if let Some(a) = p.area {
             let to_px = |mm: f64| (mm / caps.unit_mm).round().max(0.0) as u32;
@@ -374,7 +399,13 @@ impl Scanner {
     }
 
     /// Set up and start a scan (coolscan3's `cs3_scan`).
-    fn start(&mut self, p: &ScanParams, g: &Geometry, kind: ScanKind, exposure: &Exposure) -> Result<()> {
+    fn start(
+        &mut self,
+        p: &ScanParams,
+        g: &Geometry,
+        kind: ScanKind,
+        exposure: &Exposure,
+    ) -> Result<()> {
         match self.wait_ready(true)? {
             Status::NoDocument => return Err(Error::NoDocument),
             _ => {}
@@ -386,7 +417,11 @@ impl Scanner {
         let frames: Vec<(u32, u32, u32)> = (0..n)
             .map(|i| {
                 let y0 = (i as i64 * self.caps.frame_offset as i64 + g.slot_shift).max(0) as u32;
-                (y0, y0 + self.caps.frame_offset - 1, self.caps.boundary_x - 1)
+                (
+                    y0,
+                    y0 + self.caps.frame_offset - 1,
+                    self.caps.boundary_x - 1,
+                )
             })
             .collect();
         debug!("frame table: {frames:?}");
@@ -404,7 +439,11 @@ impl Scanner {
             }
         }
         let bits = self.device_bits(p.bits);
-        let samples = if self.model.hw_multisample() { p.hw_samples.clamp(1, 16) } else { 1 };
+        let samples = if self.model.hw_multisample() {
+            p.hw_samples.clamp(1, 16)
+        } else {
+            1
+        };
         for &c in &colors {
             self.wait_ready(false)?;
             let w = Window {
@@ -440,7 +479,10 @@ impl Scanner {
     /// GET WINDOW for R, G, B, returning the scanner's exposure values.
     pub fn read_exposure(&mut self) -> Result<Exposure> {
         self.wait_ready(true)?;
-        let mut e = Exposure { multiplier: 1.0, ..Default::default() };
+        let mut e = Exposure {
+            multiplier: 1.0,
+            ..Default::default()
+        };
         for c in [COLOR_RED, COLOR_GREEN, COLOR_BLUE] {
             let (pkt, n) = cmd::get_window(c);
             let d = self.check(pkt, n)?;
@@ -460,7 +502,11 @@ impl Scanner {
     /// Run the scanner's auto-exposure and return the computed exposures.
     pub fn auto_exposure(&mut self, p: &ScanParams, wb: bool) -> Result<Exposure> {
         let g = self.geometry(p)?;
-        let kind = if wb { ScanKind::AutoExposureWb } else { ScanKind::AutoExposure };
+        let kind = if wb {
+            ScanKind::AutoExposureWb
+        } else {
+            ScanKind::AutoExposure
+        };
         self.start(p, &g, kind, &p.exposure)?;
         let e = self.read_exposure()?;
         self.last_exposure = Some(e);
@@ -471,7 +517,12 @@ impl Scanner {
     /// Software auto-exposure (see [`AutoExposure::Smart`]).
     pub fn smart_exposure(&mut self, p: &ScanParams) -> Result<Exposure> {
         const TARGET: f64 = 0.90;
-        let mut e = Exposure { multiplier: 1.0, ..p.exposure };
+        // measure without the analog gain: it is applied to the result
+        let mut e = Exposure {
+            multiplier: 1.0,
+            gain: unity_gain(),
+            ..p.exposure
+        };
         e.r *= p.exposure.multiplier;
         e.g *= p.exposure.multiplier;
         e.b *= p.exposure.multiplier;
@@ -492,7 +543,11 @@ impl Scanner {
             let img = self.read_image(&probe, &g, &mut |_| true)?;
             // inner region only (unless the user chose an explicit area)
             let (w, h) = (img.width as usize, img.height as usize);
-            let (mx, my) = if p.area.is_some() { (0, 0) } else { (w / 10, h / 10) };
+            let (mx, my) = if p.area.is_some() {
+                (0, 0)
+            } else {
+                (w / 10, h / 10)
+            };
             let mut levels = [0.0f64; 3];
             let mut clipped = [0.0f64; 3];
             for c in 0..3u8 {
@@ -530,12 +585,19 @@ impl Scanner {
         }
         // read back what the scanner actually accepts (it may clamp)
         self.last_exposure = Some(e);
-        info!("smart auto exposure: r={:.0} g={:.0} b={:.0}", e.r, e.g, e.b);
+        info!(
+            "smart auto exposure: r={:.0} g={:.0} b={:.0}",
+            e.r, e.g, e.b
+        );
         Ok(e)
     }
 
     /// Perform a complete scan and return the image.
-    pub fn scan(&mut self, p: &ScanParams, progress: &mut dyn FnMut(Progress) -> bool) -> Result<RawImage> {
+    pub fn scan(
+        &mut self,
+        p: &ScanParams,
+        progress: &mut dyn FnMut(Progress) -> bool,
+    ) -> Result<RawImage> {
         let g = self.geometry(p)?;
         debug!("geometry {g:?}");
         if !progress(Progress::Status("waiting for scanner")) {
@@ -562,11 +624,20 @@ impl Scanner {
                 return Err(Error::Cancelled);
             }
             if p.auto_exposure == AutoExposure::Smart {
-                exposure = self.smart_exposure(p)?;
+                exposure = Exposure {
+                    gain: p.exposure.gain,
+                    ..self.smart_exposure(p)?
+                };
             } else {
                 let e = self.auto_exposure(p, p.auto_exposure == AutoExposure::WhiteBalance)?;
                 // coolscan3: exposure options become the AE result, multiplier reset to 1.
-                exposure = Exposure { multiplier: 1.0, r: e.r, g: e.g, b: e.b };
+                exposure = Exposure {
+                    multiplier: 1.0,
+                    r: e.r,
+                    g: e.g,
+                    b: e.b,
+                    gain: p.exposure.gain,
+                };
             }
         }
         if !progress(Progress::Status("scanning")) {
@@ -576,13 +647,26 @@ impl Scanner {
         self.read_image(p, &g, progress)
     }
 
-    fn read_image(&mut self, p: &ScanParams, g: &Geometry, progress: &mut dyn FnMut(Progress) -> bool) -> Result<RawImage> {
+    fn read_image(
+        &mut self,
+        p: &ScanParams,
+        g: &Geometry,
+        progress: &mut dyn FnMut(Progress) -> bool,
+    ) -> Result<RawImage> {
         let colors = self.colors(p).len();
         let bits = self.device_bits(p.bits);
         let bpp = if bits > 8 { 2 } else { 1 };
-        let samples = if self.model.hw_multisample() { p.hw_samples.clamp(1, 16) as usize } else { 1 };
+        let samples = if self.model.hw_multisample() {
+            p.hw_samples.clamp(1, 16) as usize
+        } else {
+            1
+        };
         let w = g.width as usize;
-        let odd = if bpp == 1 && w % 2 == 1 && self.model.pads_odd_lines() { 1 } else { 0 };
+        let odd = if bpp == 1 && w % 2 == 1 && self.model.pads_odd_lines() {
+            1
+        } else {
+            0
+        };
         let line_bytes = (colors * w * bpp + colors * odd) * samples;
         let mut img = RawImage::new(g.width, g.height, colors as u8, g.res_x, g.res_y, bits);
         let lines_per_read = p.lines_per_read.clamp(1, 64) as usize;
@@ -608,11 +692,22 @@ impl Scanner {
                 _ => return Err(Error::Sense(r.sense)),
             }
             if y == 0 {
-                log::trace!("first READ ({} bytes): {:02x?}", r.data.len(), &r.data[..r.data.len().min(64)]);
-                log::trace!("first READ, middle: {:02x?}", &r.data[r.data.len() / 2..(r.data.len() / 2 + 64).min(r.data.len())]);
+                log::trace!(
+                    "first READ ({} bytes): {:02x?}",
+                    r.data.len(),
+                    &r.data[..r.data.len().min(64)]
+                );
+                log::trace!(
+                    "first READ, middle: {:02x?}",
+                    &r.data[r.data.len() / 2..(r.data.len() / 2 + 64).min(r.data.len())]
+                );
             }
             if r.data.len() < len {
-                return Err(Error::Protocol(format!("short read: {} of {}", r.data.len(), len)));
+                return Err(Error::Protocol(format!(
+                    "short read: {} of {}",
+                    r.data.len(),
+                    len
+                )));
             }
             for li in 0..n {
                 let line = &r.data[li * line_bytes..(li + 1) * line_bytes];
@@ -635,7 +730,10 @@ impl Scanner {
                 }
             }
             y += n;
-            if !progress(Progress::Lines { done: y as u32, total: h as u32 }) {
+            if !progress(Progress::Lines {
+                done: y as u32,
+                total: h as u32,
+            }) {
                 // Abort: the scanner keeps the remaining data; a new SCAN resets it.
                 warn!("scan cancelled at line {y}");
                 return Err(Error::Cancelled);

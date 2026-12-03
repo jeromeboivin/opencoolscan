@@ -10,6 +10,8 @@
 /re/decomp/
 /re/extract/
 /re/venv/
+/re/shots/
+/re/res/
 __pycache__/
 
 # Local scans and personal sample images
@@ -23,3 +25,4 @@ __pycache__/
 .vscode/
 .idea/
 *.swp
+

@@ -36,13 +36,28 @@ pub struct DustParams {
 impl DustParams {
     /// Presets similar to Nikon's "Normal" and "Fine" ICE modes, scaled to the resolution.
     pub fn normal(dpi: u32) -> Self {
-        DustParams { threshold: 0.88, inpaint_below: 0.55, grow: grow_for(dpi, 1.0), reference_radius: ref_for(dpi) }
+        DustParams {
+            threshold: 0.88,
+            inpaint_below: 0.55,
+            grow: grow_for(dpi, 1.0),
+            reference_radius: ref_for(dpi),
+        }
     }
     pub fn fine(dpi: u32) -> Self {
-        DustParams { threshold: 0.93, inpaint_below: 0.65, grow: grow_for(dpi, 0.5), reference_radius: ref_for(dpi) }
+        DustParams {
+            threshold: 0.93,
+            inpaint_below: 0.65,
+            grow: grow_for(dpi, 0.5),
+            reference_radius: ref_for(dpi),
+        }
     }
     pub fn strong(dpi: u32) -> Self {
-        DustParams { threshold: 0.82, inpaint_below: 0.45, grow: grow_for(dpi, 1.6), reference_radius: ref_for(dpi) }
+        DustParams {
+            threshold: 0.82,
+            inpaint_below: 0.45,
+            grow: grow_for(dpi, 1.6),
+            reference_radius: ref_for(dpi),
+        }
     }
 }
 
@@ -89,7 +104,10 @@ pub fn ir_ratio(img: &Planes, p: &DustParams) -> (Vec<f32>, f32) {
         }
     }
     let red_mean = (sx / n.max(1.0)) as f32;
-    let corrected: Vec<f32> = (0..w * h).into_par_iter().map(|i| ir[i] - k * (red[i] - red_mean)).collect();
+    let corrected: Vec<f32> = (0..w * h)
+        .into_par_iter()
+        .map(|i| ir[i] - k * (red[i] - red_mean))
+        .collect();
 
     // Local clean reference: blur of IR with defects suppressed (iterate twice).
     let mut reference = box_blur(&corrected, w, h, p.reference_radius);
@@ -112,17 +130,28 @@ pub fn ir_ratio(img: &Planes, p: &DustParams) -> (Vec<f32>, f32) {
 
 /// Remove dust in place. `visible_inverted` = the scanner inverted R,G,B (hardware negative mode).
 pub fn remove_dust(img: &mut Planes, p: &DustParams, visible_inverted: bool) -> DustReport {
-    assert!(img.channels() == 4, "dust removal needs the infrared channel");
+    assert!(
+        img.channels() == 4,
+        "dust removal needs the infrared channel"
+    );
     let (w, h) = (img.width, img.height);
     let (ratio, k) = ir_ratio(img, p);
-    let mut report = DustReport { crosstalk: k, ..Default::default() };
+    let mut report = DustReport {
+        crosstalk: k,
+        ..Default::default()
+    };
 
     // Opaque areas (film holder, slide mount) are not dust: exclude them and their surroundings.
     let ir = &img.c[3];
     let clean_level = quantile(ir, 0.9).max(1e-4);
     let opaque_core: Vec<bool> = ir.par_iter().map(|&v| v < clean_level * 0.25).collect();
     // Only large opaque areas count as holder: erode away small specks first.
-    let big_opaque = dilate(&erode(&opaque_core, w, h, 6), w, h, 6 + p.reference_radius / 2 + p.grow + 2);
+    let big_opaque = dilate(
+        &erode(&opaque_core, w, h, 6),
+        w,
+        h,
+        6 + p.reference_radius / 2 + p.grow + 2,
+    );
 
     // Defect mask: strongly blocked pixels, dilated.
     let core: Vec<bool> = ratio
@@ -130,7 +159,11 @@ pub fn remove_dust(img: &mut Planes, p: &DustParams, visible_inverted: bool) -> 
         .zip(big_opaque.par_iter())
         .map(|(&r, &o)| r < p.inpaint_below && !o)
         .collect();
-    let soft: Vec<bool> = ratio.par_iter().zip(big_opaque.par_iter()).map(|(&r, &o)| r < p.threshold && !o).collect();
+    let soft: Vec<bool> = ratio
+        .par_iter()
+        .zip(big_opaque.par_iter())
+        .map(|(&r, &o)| r < p.threshold && !o)
+        .collect();
     let mut mask = dilate(&core, w, h, p.grow);
     // Soft defects adjacent to the core are inpainted too (dust halos).
     let near = dilate(&core, w, h, p.grow + 1);
@@ -169,7 +202,11 @@ pub fn remove_dust(img: &mut Planes, p: &DustParams, visible_inverted: bool) -> 
         }
     }
     // Clean the IR channel too, so it no longer shows defects.
-    let ir_clean: Vec<f32> = img.c[3].iter().zip(ratio.iter()).map(|(&v, &r)| if r < p.threshold { v / r.max(0.05) } else { v }).collect();
+    let ir_clean: Vec<f32> = img.c[3]
+        .iter()
+        .zip(ratio.iter())
+        .map(|(&v, &r)| if r < p.threshold { v / r.max(0.05) } else { v })
+        .collect();
     img.c[3] = ir_clean;
     report.defect_pixels = mask.iter().filter(|&&m| m).count();
     report
@@ -345,6 +382,11 @@ mod tests {
         assert!(rep.defect_pixels > 40);
         let i = 40 * w + 60;
         let expect = 0.2 + 0.5 * (60.0 / 128.0);
-        assert!((p.c[0][i] - expect).abs() < 0.03, "got {} expected {}", p.c[0][i], expect);
+        assert!(
+            (p.c[0][i] - expect).abs() < 0.03,
+            "got {} expected {}",
+            p.c[0][i],
+            expect
+        );
     }
 }

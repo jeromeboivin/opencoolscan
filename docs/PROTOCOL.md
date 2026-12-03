@@ -116,3 +116,14 @@ ASCII object names: `01` "6Strip" (adapter type), `40` "SCAN Motor", `41` "AF Mo
 `46` "6SA_OBJECT", `50` "DA_COARSE", `51` "DA_FINE", `60` "EXP_TIME", `61` "GAIN".
 `E1 00 <obj> …` reads objects `40`, `41`, `46`, `81`, `91`, `A0` (last AF point), `B3`, `B4`,
 `C0`, `C1` (focus), `D2`, `D6`; none of them exposes a frame list.
+
+
+* Page C1 byte `0x0E` is the page number holding the **film adapter name** and byte `0x0F`
+  the page of the adapter object (`01` and `46` above). Byte `0x04` bit 0 and the bytes at
+  `0x10`/`0x11` are further flags (several of them may be extended with bit 7 set).
+* In an object page the ASCII name starts at byte 5 (`06 pp 00 len 00 'n' 'a' 'm' 'e' 00`).
+  The adapter names known to the module are `Mount`, `Strip`, `6Strip`, `36Strip` and two
+  more; `6Strip` and `36Strip` are treated as `Strip`.
+* With an adapter known, the module then issues `READ` with data type `8E` (6 bytes, not
+  understood yet) and `8F` qualifier `03` (frame table: `len16, n, 00` followed by 8 bytes
+  per frame), before its first SET WINDOW.

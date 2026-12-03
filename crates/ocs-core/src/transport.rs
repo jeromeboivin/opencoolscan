@@ -106,16 +106,26 @@ impl<P: BulkPipe> NikonUsb<P> {
 
 impl<P: BulkPipe> Transport for NikonUsb<P> {
     fn command(&mut self, packet: &[u8], data_in: usize) -> Result<Reply> {
-        let op = *packet.first().ok_or_else(|| Error::Protocol("empty command".into()))?;
-        let n_cmd = cdb_len(op).ok_or_else(|| Error::Protocol(format!("unknown opcode {op:#04x}")))?;
+        let op = *packet
+            .first()
+            .ok_or_else(|| Error::Protocol("empty command".into()))?;
+        let n_cmd =
+            cdb_len(op).ok_or_else(|| Error::Protocol(format!("unknown opcode {op:#04x}")))?;
         if packet.len() < n_cmd {
             return Err(Error::Protocol(format!("short CDB for {op:#04x}")));
         }
         let data_out = &packet[n_cmd..];
         if !data_out.is_empty() && data_in > 0 {
-            return Err(Error::Protocol("both data in and data out requested".into()));
+            return Err(Error::Protocol(
+                "both data in and data out requested".into(),
+            ));
         }
-        trace!("cmd {:02x?} out={} in={}", &packet[..n_cmd], data_out.len(), data_in);
+        trace!(
+            "cmd {:02x?} out={} in={}",
+            &packet[..n_cmd],
+            data_out.len(),
+            data_in
+        );
 
         self.pipe.write(&packet[..n_cmd])?;
         self.pipe.write(&[PHASE_QUERY])?;
@@ -126,9 +136,15 @@ impl<P: BulkPipe> Transport for NikonUsb<P> {
         match phase {
             PHASE_OUT if !data_out.is_empty() => self.pipe.write(data_out)?,
             PHASE_IN if data_in > 0 => data = self.pipe.read(data_in)?,
-            PHASE_NONE => return Err(Error::Protocol(format!("scanner did not accept command {op:#04x}"))),
+            PHASE_NONE => {
+                return Err(Error::Protocol(format!(
+                    "scanner did not accept command {op:#04x}"
+                )))
+            }
             PHASE_OUT | PHASE_IN => {
-                return Err(Error::Protocol(format!("unexpected data phase {phase} for command {op:#04x}")))
+                return Err(Error::Protocol(format!(
+                    "unexpected data phase {phase} for command {op:#04x}"
+                )))
             }
             _ => {
                 if !data_out.is_empty() || data_in > 0 {
@@ -137,7 +153,9 @@ impl<P: BulkPipe> Transport for NikonUsb<P> {
             }
         }
         let st = self.read_status()?;
-        let st: [u8; 8] = st.try_into().map_err(|_| Error::Protocol("short status".into()))?;
+        let st: [u8; 8] = st
+            .try_into()
+            .map_err(|_| Error::Protocol("short status".into()))?;
         let sense = Sense::from_status_bytes(&st);
         if sense.key != 0 {
             debug!("cmd {op:#04x}: sense {sense}");
@@ -189,7 +207,9 @@ impl<P: BulkPipe> Transport for NikonUsb<P> {
                 }
             }
         }
-        Err(Error::Protocol("could not resynchronise with the scanner — please switch it off and on".into()))
+        Err(Error::Protocol(
+            "could not resynchronise with the scanner — please switch it off and on".into(),
+        ))
     }
 }
 
@@ -202,7 +222,11 @@ pub mod usb {
 
     pub const NIKON_VID: u16 = 0x04b0;
     /// LS-40 (Coolscan IV ED), LS-50 (Coolscan V ED), LS-5000.
-    pub const SUPPORTED_PIDS: [(u16, &str); 3] = [(0x4000, "LS-40 ED"), (0x4001, "LS-50 ED"), (0x4002, "LS-5000 ED")];
+    pub const SUPPORTED_PIDS: [(u16, &str); 3] = [
+        (0x4000, "LS-40 ED"),
+        (0x4001, "LS-50 ED"),
+        (0x4002, "LS-5000 ED"),
+    ];
 
     #[derive(Debug, Clone)]
     pub struct Found {
@@ -211,14 +235,19 @@ pub mod usb {
     }
 
     pub fn list() -> Result<Vec<Found>> {
-        let devs = nusb::list_devices().wait().map_err(|e| Error::Usb(e.to_string()))?;
+        let devs = nusb::list_devices()
+            .wait()
+            .map_err(|e| Error::Usb(e.to_string()))?;
         Ok(devs
             .filter(|d| d.vendor_id() == NIKON_VID)
             .filter_map(|d| {
                 SUPPORTED_PIDS
                     .iter()
                     .find(|(p, _)| *p == d.product_id())
-                    .map(|(_, n)| Found { info: d.clone(), name: n })
+                    .map(|(_, n)| Found {
+                        info: d.clone(),
+                        name: n,
+                    })
             })
             .collect())
     }
@@ -235,8 +264,14 @@ pub mod usb {
 
     impl UsbPipe {
         pub fn open(found: &Found) -> Result<Self> {
-            let dev = found.info.open().wait().map_err(|e| Error::Usb(format!("open: {e} (check udev permissions)")))?;
-            let cfg = dev.active_configuration().map_err(|e| Error::Usb(e.to_string()))?;
+            let dev = found
+                .info
+                .open()
+                .wait()
+                .map_err(|e| Error::Usb(format!("open: {e} (check udev permissions)")))?;
+            let cfg = dev
+                .active_configuration()
+                .map_err(|e| Error::Usb(e.to_string()))?;
             let mut chosen = None;
             for iface in cfg.interfaces() {
                 for alt in iface.alt_settings() {
@@ -259,13 +294,18 @@ pub mod usb {
                     break;
                 }
             }
-            let (ifn, ein, eout) = chosen.ok_or_else(|| Error::Usb("no bulk endpoints found".into()))?;
+            let (ifn, ein, eout) =
+                chosen.ok_or_else(|| Error::Usb("no bulk endpoints found".into()))?;
             let iface = dev
                 .detach_and_claim_interface(ifn)
                 .wait()
                 .map_err(|e| Error::Usb(format!("claim interface {ifn}: {e}")))?;
-            let mut ep_out = iface.endpoint::<Bulk, Out>(eout).map_err(|e| Error::Usb(e.to_string()))?;
-            let mut ep_in = iface.endpoint::<Bulk, In>(ein).map_err(|e| Error::Usb(e.to_string()))?;
+            let mut ep_out = iface
+                .endpoint::<Bulk, Out>(eout)
+                .map_err(|e| Error::Usb(e.to_string()))?;
+            let mut ep_in = iface
+                .endpoint::<Bulk, In>(ein)
+                .map_err(|e| Error::Usb(e.to_string()))?;
             // Resynchronise data toggles (a previous session may have left them out of step;
             // SANE's sanei_usb does the same).
             if std::env::var_os("OCS_NO_CLEAR_HALT").is_none() {
@@ -283,7 +323,14 @@ pub mod usb {
                 found.name
             );
             debug!("opened {desc}");
-            let mut pipe = UsbPipe { ep_out, ep_in, _iface: iface, desc, timeout: Duration::from_secs(30), leftover: Vec::new() };
+            let mut pipe = UsbPipe {
+                ep_out,
+                ep_in,
+                _iface: iface,
+                desc,
+                timeout: Duration::from_secs(30),
+                leftover: Vec::new(),
+            };
             let n = pipe.drain();
             if n > 0 {
                 warn!("drained {n} stale bytes left by a previous session");
@@ -294,7 +341,9 @@ pub mod usb {
 
     impl BulkPipe for UsbPipe {
         fn write(&mut self, data: &[u8]) -> Result<()> {
-            let c = self.ep_out.transfer_blocking(Buffer::from(data.to_vec()), self.timeout);
+            let c = self
+                .ep_out
+                .transfer_blocking(Buffer::from(data.to_vec()), self.timeout);
             match c.status {
                 Ok(()) => Ok(()),
                 Err(nusb::transfer::TransferError::Cancelled) => Err(Error::Timeout),
@@ -315,7 +364,9 @@ pub mod usb {
             self.leftover.clear();
             let mps = self.ep_in.max_packet_size().max(1);
             for _ in 0..64 {
-                let c = self.ep_in.transfer_blocking(Buffer::new(mps), Duration::from_millis(250));
+                let c = self
+                    .ep_in
+                    .transfer_blocking(Buffer::new(mps), Duration::from_millis(250));
                 match c.status {
                     Ok(()) if c.actual_len > 0 => {
                         debug!("drain: {:02x?}", &c.buffer[..c.actual_len.min(16)]);
@@ -345,7 +396,11 @@ pub mod usb {
                 // If `want` is a multiple of the packet size the device sends no short
                 // packet, so we must ask for exactly that; otherwise round up so the final
                 // short packet terminates the transfer.
-                let req = if want >= CHUNK { CHUNK } else { want.div_ceil(mps) * mps };
+                let req = if want >= CHUNK {
+                    CHUNK
+                } else {
+                    want.div_ceil(mps) * mps
+                };
                 let mut buf = self.ep_in.allocate(req);
                 buf.set_requested_len(req);
                 let c = self.ep_in.transfer_blocking(buf, self.timeout);
@@ -380,8 +435,14 @@ pub mod usb {
     pub fn reset_first() -> Result<()> {
         let found = list()?;
         let f = found.first().ok_or(Error::NoDevice)?;
-        let dev = f.info.open().wait().map_err(|e| Error::Usb(e.to_string()))?;
-        dev.reset().wait().map_err(|e| Error::Usb(format!("reset: {e}")))
+        let dev = f
+            .info
+            .open()
+            .wait()
+            .map_err(|e| Error::Usb(e.to_string()))?;
+        dev.reset()
+            .wait()
+            .map_err(|e| Error::Usb(format!("reset: {e}")))
     }
 
     /// Open the first supported scanner.
@@ -427,14 +488,21 @@ mod tests {
         let pkt = crate::protocol::cmd::scan(&[1, 2, 3]);
         t.command(&pkt, 0).unwrap();
         let p = t.into_inner();
-        assert_eq!(p.written, vec![vec![0x1b, 0, 0, 0, 3, 0], vec![0xd0], vec![1, 2, 3]]);
+        assert_eq!(
+            p.written,
+            vec![vec![0x1b, 0, 0, 0, 3, 0], vec![0xd0], vec![1, 2, 3]]
+        );
     }
 
     #[test]
     fn data_in_and_sense() {
         let pipe = Scripted {
             written: vec![],
-            replies: VecDeque::from(vec![vec![PHASE_IN], vec![7; 13], vec![0, 2, 0x3a, 0, 0, 0, 0, 0]]),
+            replies: VecDeque::from(vec![
+                vec![PHASE_IN],
+                vec![7; 13],
+                vec![0, 2, 0x3a, 0, 0, 0, 0, 0],
+            ]),
         };
         let mut t = NikonUsb::new(pipe);
         let (c, n) = crate::protocol::cmd::read_focus();

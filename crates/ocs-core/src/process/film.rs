@@ -36,7 +36,12 @@ impl FilmType {
             FilmType::BwPositive => "B&W positive",
         }
     }
-    pub const ALL: [FilmType; 4] = [FilmType::Positive, FilmType::ColorNegative, FilmType::BwNegative, FilmType::BwPositive];
+    pub const ALL: [FilmType; 4] = [
+        FilmType::Positive,
+        FilmType::ColorNegative,
+        FilmType::BwNegative,
+        FilmType::BwPositive,
+    ];
 }
 
 #[inline]
@@ -99,16 +104,30 @@ pub fn estimate_base(img: &Planes) -> [f32; 3] {
 /// `clip` = fraction of pixels clipped at each end (per channel).
 /// `clip_black` / `clip_white` = fraction of picture pixels clipped at each end
 /// (Nikon Scan's LS-40 rendering of B&W negatives ≈ 0.5 % / 1.5 %).
-pub fn invert_negative(img: &mut Planes, base: Option<[f32; 3]>, clip_black: f32, clip_white: f32, bw: bool) {
+pub fn invert_negative(
+    img: &mut Planes,
+    base: Option<[f32; 3]>,
+    clip_black: f32,
+    clip_white: f32,
+    bw: bool,
+) {
     let base = base.unwrap_or_else(|| estimate_base(img));
     let nc = img.channels().min(3);
     let eps = 1e-4f32;
     // density per channel
     let mut dens: Vec<Vec<f32>> = (0..nc)
-        .map(|c| img.c[c].par_iter().map(|&t| (base[c] / t.max(eps)).max(1.0).log10()).collect())
+        .map(|c| {
+            img.c[c]
+                .par_iter()
+                .map(|&t| (base[c] / t.max(eps)).max(1.0).log10())
+                .collect()
+        })
         .collect();
     if bw && nc == 3 {
-        let l: Vec<f32> = (0..img.len()).into_par_iter().map(|i| (dens[0][i] + dens[1][i] + dens[2][i]) / 3.0).collect();
+        let l: Vec<f32> = (0..img.len())
+            .into_par_iter()
+            .map(|i| (dens[0][i] + dens[1][i] + dens[2][i]) / 3.0)
+            .collect();
         dens = vec![l.clone(), l.clone(), l];
     }
     let idx = stat_indices(img.width, img.height);
@@ -127,18 +146,21 @@ pub fn invert_negative(img: &mut Planes, base: Option<[f32; 3]>, clip_black: f32
         // k chosen so the density range spans ~2.3 stops of print contrast per unit.
         let range = hi - lo;
         let opaque_d = (1.0f32 / 0.015).log10();
-        img.c[c].par_iter_mut().zip(d.par_iter()).for_each(|(o, &dv)| {
-            // Opaque holder / mount: render black rather than blown-out white.
-            if dv > opaque_d + 0.3 {
-                *o = 0.0;
-                return;
-            }
-            let t = ((dv - lo) / range).clamp(0.0, 1.0);
-            // Display value proportional to normalised density (stored linear here, the
-            // sRGB encoding at the end of the pipeline turns it back into `t`). Fitted
-            // against Nikon Scan's own output for the same LS-40 frame.
-            *o = srgb_eotf(t);
-        });
+        img.c[c]
+            .par_iter_mut()
+            .zip(d.par_iter())
+            .for_each(|(o, &dv)| {
+                // Opaque holder / mount: render black rather than blown-out white.
+                if dv > opaque_d + 0.3 {
+                    *o = 0.0;
+                    return;
+                }
+                let t = ((dv - lo) / range).clamp(0.0, 1.0);
+                // Display value proportional to normalised density (stored linear here, the
+                // sRGB encoding at the end of the pipeline turns it back into `t`). Fitted
+                // against Nikon Scan's own output for the same LS-40 frame.
+                *o = srgb_eotf(t);
+            });
     }
 }
 
@@ -162,7 +184,8 @@ pub fn auto_levels(img: &mut Planes, clip: f32, per_channel: bool) {
 
 fn stretch(v: &mut [f32], lo: f32, hi: f32) {
     let r = (hi - lo).max(1e-4);
-    v.par_iter_mut().for_each(|x| *x = ((*x - lo) / r).clamp(0.0, 1.0));
+    v.par_iter_mut()
+        .for_each(|x| *x = ((*x - lo) / r).clamp(0.0, 1.0));
 }
 
 /// Encode linear → sRGB (in place, RGB channels only).
@@ -176,5 +199,9 @@ pub fn encode_srgb(img: &mut Planes) {
 /// Collapse to one luminance channel (Rec.709), keeping IR out.
 pub fn to_gray(img: &Planes) -> Planes {
     let l = img.luma();
-    Planes { width: img.width, height: img.height, c: vec![l] }
+    Planes {
+        width: img.width,
+        height: img.height,
+        c: vec![l],
+    }
 }

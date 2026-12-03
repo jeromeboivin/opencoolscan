@@ -14,15 +14,30 @@ use ocs_core::sim::SimConfig;
 use ocs_core::{transport, workflow, RawImage};
 
 pub enum Cmd {
-    Connect { sim: Option<SimConfig> },
+    Connect {
+        sim: Option<SimConfig>,
+    },
     Eject,
     Load,
-    Autofocus { params: ScanParams },
-    Preview { params: ScanParams },
+    Autofocus {
+        params: ScanParams,
+    },
+    Preview {
+        params: ScanParams,
+    },
+    /// Preview of `params.area` at `params.dpi` (zoomed preview).
+    PreviewArea {
+        params: ScanParams,
+    },
     /// Low-res scans of the given (label, params) frames.
-    Thumbnails { jobs: Vec<(u32, ScanParams)> },
+    Thumbnails {
+        jobs: Vec<(u32, ScanParams)>,
+    },
     /// Detect the pictures actually on the strip.
-    Detect { params: ScanParams, negative: bool },
+    Detect {
+        params: ScanParams,
+        negative: bool,
+    },
     Scan(Box<ScanJob>),
 }
 
@@ -31,26 +46,60 @@ pub struct ScanJob {
     pub frames: Vec<(u32, ScanParams)>,
     pub passes: u32,
     pub settings: ProcessSettings,
-    pub out_dir: PathBuf,
-    pub basename: String,
+    /// Where to save each frame (same order as `frames`); `None` = keep in memory only
+    /// (the image opens in an image window, like Nikon Scan without "Save to disk").
+    pub save: Option<SaveSpec>,
+    /// Stop at the first frame that fails (batch scans).
+    pub stop_on_errors: bool,
+}
+
+pub struct SaveSpec {
+    pub paths: Vec<PathBuf>,
     pub format: Format,
+    pub jpeg_quality: u8,
     pub save_raw: bool,
 }
 
 pub enum Event {
-    Connected { desc: String, model: Model, caps: Capabilities, firmware: String },
+    Connected {
+        desc: String,
+        model: Model,
+        caps: Capabilities,
+        firmware: String,
+    },
     Status(String),
     Progress(f32),
-    Preview { frame: u32, raw: RawImage },
-    Thumb { frame: u32, raw: RawImage },
-    Strip { frames: Vec<workflow::DetectedFrame>, thumbs: Vec<RawImage> },
-    Scanned { frame: u32, path: PathBuf, warnings: Vec<String> },
+    Preview {
+        frame: u32,
+        raw: RawImage,
+    },
+    Thumb {
+        frame: u32,
+        raw: RawImage,
+    },
+    Strip {
+        frames: Vec<workflow::DetectedFrame>,
+        thumbs: Vec<RawImage>,
+    },
+    Scanned {
+        frame: u32,
+        path: Option<PathBuf>,
+        image: Box<RawImage>,
+        warnings: Vec<String>,
+    },
+    /// One line for the progress window's log.
+    Log(String),
     Focus(u32),
     Error(String),
     Idle,
 }
 
-pub fn spawn(rx: Receiver<Cmd>, tx: Sender<Event>, cancel: Arc<AtomicBool>, repaint: impl Fn() + Send + 'static) {
+pub fn spawn(
+    rx: Receiver<Cmd>,
+    tx: Sender<Event>,
+    cancel: Arc<AtomicBool>,
+    repaint: impl Fn() + Send + 'static,
+) {
     std::thread::Builder::new()
         .name("scanner".into())
         .spawn(move || {
@@ -100,11 +149,18 @@ pub fn spawn(rx: Receiver<Cmd>, tx: Sender<Event>, cancel: Arc<AtomicBool>, repa
         .expect("spawn scanner thread");
 }
 
-fn progress_cb<'a>(send: &'a dyn Fn(Event), cancel: &'a AtomicBool, base: f32, span: f32) -> impl FnMut(Progress) -> bool + 'a {
+fn progress_cb<'a>(
+    send: &'a dyn Fn(Event),
+    cancel: &'a AtomicBool,
+    base: f32,
+    span: f32,
+) -> impl FnMut(Progress) -> bool + 'a {
     move |p| {
         match p {
             Progress::Status(s) => send(Event::Status(s.to_string())),
-            Progress::Lines { done, total } => send(Event::Progress(base + span * done as f32 / total.max(1) as f32)),
+            Progress::Lines { done, total } => send(Event::Progress(
+                base + span * done as f32 / total.max(1) as f32,
+            )),
         }
         !cancel.load(Ordering::SeqCst)
     }
@@ -121,13 +177,20 @@ fn run(s: &mut Scanner, cmd: Cmd, send: &dyn Fn(Event), cancel: &AtomicBool) -> 
             send(Event::Status("loading".into()));
             s.load()?;
             s.refresh_capabilities()?;
-            send(Event::Connected { desc: s.describe(), model: s.model, caps: s.caps.clone(), firmware: s.inquiry.revision.clone() });
+            send(Event::Connected {
+                desc: s.describe(),
+                model: s.model,
+                caps: s.caps.clone(),
+                firmware: s.inquiry.revision.clone(),
+            });
         }
         Cmd::Autofocus { params } => {
             send(Event::Status("focusing".into()));
             let g = s.geometry(&params)?;
             let pos = match params.focus {
-                ocs_core::Focus::AutoAt(x, y) => s.autofocus_at(x, y + (params.frame - 1) * s.caps.frame_offset)?,
+                ocs_core::Focus::AutoAt(x, y) => {
+                    s.autofocus_at(x, y + (params.frame - 1) * s.caps.frame_offset)?
+                }
                 _ => s.autofocus_at(g.x + g.real_width / 2, g.y + g.real_height / 2)?,
             };
             send(Event::Focus(pos));
@@ -138,12 +201,22 @@ fn run(s: &mut Scanner, cmd: Cmd, send: &dyn Fn(Event), cancel: &AtomicBool) -> 
             send(Event::Focus(s.focus_position));
             send(Event::Preview { frame, raw });
         }
+        Cmd::PreviewArea { params } => {
+            let frame = params.frame;
+            let raw = workflow::scan_frame(s, &params, &mut progress_cb(send, cancel, 0.0, 1.0))?;
+            send(Event::Focus(s.focus_position));
+            send(Event::Preview { frame, raw });
+        }
         Cmd::Thumbnails { jobs } => {
             let n = jobs.len().max(1);
             let span = 1.0 / n as f32;
             for (k, (f, p)) in jobs.into_iter().enumerate() {
                 send(Event::Status(format!("thumbnail {}/{n}", k + 1)));
-                let raw = workflow::scan_frame(s, &p, &mut progress_cb(send, cancel, k as f32 * span, span))?;
+                let raw = workflow::scan_frame(
+                    s,
+                    &p,
+                    &mut progress_cb(send, cancel, k as f32 * span, span),
+                )?;
                 send(Event::Thumb { frame: f, raw });
             }
         }
@@ -156,7 +229,9 @@ fn run(s: &mut Scanner, cmd: Cmd, send: &dyn Fn(Event), cancel: &AtomicBool) -> 
                     if done == total {
                         slot += 1.0;
                     }
-                    send(Event::Progress(((slot + done as f32 / total.max(1) as f32) / n).min(1.0)));
+                    send(Event::Progress(
+                        ((slot + done as f32 / total.max(1) as f32) / n).min(1.0),
+                    ));
                 }
                 !cancel.load(Ordering::SeqCst)
             })?;
@@ -168,38 +243,81 @@ fn run(s: &mut Scanner, cmd: Cmd, send: &dyn Fn(Event), cancel: &AtomicBool) -> 
                 .map(|f| {
                     let y0 = (f.y0_mm * k) as u32;
                     let y1 = ((f.y1_mm * k) as u32).min(layout.overview.height);
-                    layout.overview.crop(0, y0, layout.overview.width, y1.saturating_sub(y0).max(1))
+                    layout
+                        .overview
+                        .crop(0, y0, layout.overview.width, y1.saturating_sub(y0).max(1))
                 })
                 .collect();
-            send(Event::Status(format!("{} picture(s) found on the strip", layout.frames.len())));
-            send(Event::Strip { frames: layout.frames, thumbs });
+            send(Event::Status(format!(
+                "{} picture(s) found on the strip",
+                layout.frames.len()
+            )));
+            send(Event::Strip {
+                frames: layout.frames,
+                thumbs,
+            });
         }
         Cmd::Scan(job) => {
-            std::fs::create_dir_all(&job.out_dir)?;
             let n = job.frames.len().max(1) as f32;
             for (k, (frame, params)) in job.frames.iter().enumerate() {
                 let span = 1.0 / n / job.passes.max(1) as f32;
-                send(Event::Status(format!("scanning frame {frame}")));
-                let raw = workflow::multi_pass(s, params, job.passes, &mut |pass, p| {
-                    let base = (k as f32 + (pass - 1) as f32 / job.passes.max(1) as f32) / n;
-                    progress_cb(send, cancel, base, span)(p)
-                })?;
-                send(Event::Status(format!("processing frame {frame}")));
-                let ext = match job.format {
-                    Format::Tiff16 | Format::Tiff8 => "tif",
-                    Format::Png16 | Format::Png8 => "png",
-                    Format::Jpeg => "jpg",
-                };
-                let path = job.out_dir.join(format!("{}-{:02}.{}", job.basename, frame, ext));
-                if job.save_raw {
-                    let rp = job.out_dir.join(format!("{}-{:02}-raw.tif", job.basename, frame));
-                    output::save(&raw, &rp, Format::Tiff16, 95)?;
+                send(Event::Status(format!("Performing Scan... (frame {frame})")));
+                send(Event::Log(format!("Scan of frame {frame} started.")));
+                let res = (|| -> anyhow::Result<()> {
+                    let raw = workflow::multi_pass(s, params, job.passes, &mut |pass, p| {
+                        let base = (k as f32 + (pass - 1) as f32 / job.passes.max(1) as f32) / n;
+                        progress_cb(send, cancel, base, span)(p)
+                    })?;
+                    send(Event::Status(format!(
+                        "Processing Image... (frame {frame})"
+                    )));
+                    let (img, rep) = process::process(&raw, &job.settings);
+                    let mut path = None;
+                    if let Some(save) = &job.save {
+                        let p = save
+                            .paths
+                            .get(k)
+                            .cloned()
+                            .unwrap_or_else(|| PathBuf::from(format!("scan-{frame:02}.tif")));
+                        if let Some(dir) = p.parent() {
+                            std::fs::create_dir_all(dir)?;
+                        }
+                        if save.save_raw {
+                            let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("scan");
+                            output::save(
+                                &raw,
+                                &p.with_file_name(format!("{stem}-raw.tif")),
+                                Format::Tiff16,
+                                95,
+                            )?;
+                        }
+                        output::save(&img, &p, save.format, save.jpeg_quality)?;
+                        send(Event::Log(format!(
+                            "The image was saved as \"{}\".",
+                            p.display()
+                        )));
+                        path = Some(p);
+                    } else {
+                        send(Event::Log("The image was not saved to a file.".into()));
+                    }
+                    send(Event::Scanned {
+                        frame: *frame,
+                        path,
+                        image: Box::new(img),
+                        warnings: rep.warnings,
+                    });
+                    Ok(())
+                })();
+                match res {
+                    Ok(()) => send(Event::Log(format!("Scan of frame {frame} completed."))),
+                    Err(e) if job.stop_on_errors || cancel.load(Ordering::SeqCst) => return Err(e),
+                    Err(e) => {
+                        send(Event::Log(format!("Scan of frame {frame} failed: {e:#}")));
+                        send(Event::Error(format!("frame {frame}: {e:#}")));
+                    }
                 }
-                let (img, rep) = process::process(&raw, &job.settings);
-                output::save(&img, &path, job.format, 95)?;
-                send(Event::Scanned { frame: *frame, path, warnings: rep.warnings });
             }
-            send(Event::Status("scan complete".into()));
+            send(Event::Status("Ready.".into()));
         }
         Cmd::Connect { .. } => unreachable!(),
     }

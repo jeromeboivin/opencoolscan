@@ -20,7 +20,11 @@ pub fn preview_params(base: &ScanParams, caps_max: u32) -> ScanParams {
 }
 
 /// Low resolution preview of the selected frame.
-pub fn preview(sc: &mut Scanner, base: &ScanParams, progress: &mut dyn FnMut(Progress) -> bool) -> Result<RawImage> {
+pub fn preview(
+    sc: &mut Scanner,
+    base: &ScanParams,
+    progress: &mut dyn FnMut(Progress) -> bool,
+) -> Result<RawImage> {
     let p = preview_params(base, sc.caps.res_x_max);
     scan_frame(sc, &p, progress)
 }
@@ -28,11 +32,18 @@ pub fn preview(sc: &mut Scanner, base: &ScanParams, progress: &mut dyn FnMut(Pro
 /// Scan what `p` describes (frame slot + film offset + area) without ever running past
 /// a holder slot end: the window is converted to strip coordinates and scanned with
 /// [`scan_span`] (a single window when it fits inside its slot).
-pub fn scan_frame(sc: &mut Scanner, p: &ScanParams, progress: &mut dyn FnMut(Progress) -> bool) -> Result<RawImage> {
+pub fn scan_frame(
+    sc: &mut Scanner,
+    p: &ScanParams,
+    progress: &mut dyn FnMut(Progress) -> bool,
+) -> Result<RawImage> {
     let caps = sc.caps.clone();
     let pitch_mm = caps.frame_offset as f64 * caps.unit_mm;
     let full = caps.boundary_y as f64 * caps.unit_mm;
-    let (a0, a1) = p.area.map(|a| (a.y0.min(a.y1), a.y0.max(a.y1))).unwrap_or((0.0, full));
+    let (a0, a1) = p
+        .area
+        .map(|a| (a.y0.min(a.y1), a.y0.max(a.y1)))
+        .unwrap_or((0.0, full));
     let origin = (p.frame.max(1) - 1) as f64 * pitch_mm + p.offset_mm;
     let y0 = (origin + a0).max(0.0);
     let y1 = origin + a1.min(full);
@@ -82,7 +93,14 @@ pub fn multi_pass(
     let passes = passes.max(1);
     let mut imgs = Vec::with_capacity(passes as usize);
     for i in 0..passes {
-        let pp = if i == 0 { p.clone() } else { ScanParams { focus: Focus::Keep, ..p.clone() } };
+        let pp = if i == 0 {
+            p.clone()
+        } else {
+            ScanParams {
+                focus: Focus::Keep,
+                ..p.clone()
+            }
+        };
         imgs.push(scan_frame(sc, &pp, &mut |pr| progress(i + 1, pr))?);
     }
     if imgs.len() == 1 {
@@ -92,7 +110,12 @@ pub fn multi_pass(
 }
 
 /// Detect picture frames in a raw (non-processed) image.
-pub fn split_frames(raw: &RawImage, film: FilmType, hw_inverted: bool, frame_len_mm: f64) -> Vec<frames::FrameRect> {
+pub fn split_frames(
+    raw: &RawImage,
+    film: FilmType,
+    hw_inverted: bool,
+    frame_len_mm: f64,
+) -> Vec<frames::FrameRect> {
     let planes = Planes::from_raw(&raw.rgb());
     let look = match (film.is_negative(), hw_inverted) {
         (true, false) => frames::GapLook::Bright,
@@ -103,7 +126,11 @@ pub fn split_frames(raw: &RawImage, film: FilmType, hw_inverted: bool, frame_len
 }
 
 /// Convert a frame rectangle detected on a preview (pixels) into a scan area in mm.
-pub fn rect_to_area_mm(r: &frames::FrameRect, preview_dpi: u32, margin_mm: f64) -> crate::scanner::AreaMm {
+pub fn rect_to_area_mm(
+    r: &frames::FrameRect,
+    preview_dpi: u32,
+    margin_mm: f64,
+) -> crate::scanner::AreaMm {
     let k = 25.4 / preview_dpi.max(1) as f64;
     crate::scanner::AreaMm {
         x0: (r.x0 as f64 * k - margin_mm).max(0.0),
@@ -114,7 +141,11 @@ pub fn rect_to_area_mm(r: &frames::FrameRect, preview_dpi: u32, margin_mm: f64) 
 }
 
 pub fn check_cancel(ok: bool) -> Result<()> {
-    if ok { Ok(()) } else { Err(Error::Cancelled) }
+    if ok {
+        Ok(())
+    } else {
+        Err(Error::Cancelled)
+    }
 }
 
 /// A picture located on the strip, in holder coordinates (mm from the strip origin).
@@ -175,14 +206,19 @@ pub fn detect_strip(
     let mut overview = RawImage::new(g0.width, rows_total as u32, 3, g0.res_x, g0.res_y, 8);
     let mut written = vec![false; rows_total];
     for k in 1..=n {
-        let tp = ScanParams { frame: k, ..p.clone() };
+        let tp = ScanParams {
+            frame: k,
+            ..p.clone()
+        };
         let g = sc.geometry(&tp)?;
         let tile = sc.scan(&tp, progress)?;
         let row0 = (g.y / g.pitch_y) as usize;
         for r in 0..tile.height as usize {
             let dst = row0 + r;
             if dst < rows_total {
-                overview.row_mut(dst as u32).copy_from_slice(tile.row(r as u32));
+                overview
+                    .row_mut(dst as u32)
+                    .copy_from_slice(tile.row(r as u32));
                 written[dst] = true;
             }
         }
@@ -190,10 +226,18 @@ pub fn detect_strip(
         let tp_planes = Planes::from_raw(&tile.rgb());
         let w = tp_planes.width;
         let cls = frames::classify(&tp_planes, negative, true, (w / 5, w - w / 5));
-        let no_film = cls.iter().filter(|c| **c == frames::Content::Opaque).count();
+        let no_film = cls
+            .iter()
+            .filter(|c| **c == frames::Content::Opaque)
+            .count();
         if k > 1 && no_film * 10 >= cls.len() * 7 {
             log::info!("no film in slot {k}: end of strip, stopping overview");
-            overview = overview.crop(0, 0, overview.width, ((row0 + tile.height as usize).min(rows_total)) as u32);
+            overview = overview.crop(
+                0,
+                0,
+                overview.width,
+                ((row0 + tile.height as usize).min(rows_total)) as u32,
+            );
             break;
         }
     }
@@ -207,7 +251,11 @@ pub fn detect_strip(
         }
     }
     let frames = frames_on_overview(&overview, negative);
-    Ok(StripLayout { frames, overview, overview_dpi: dpi })
+    Ok(StripLayout {
+        frames,
+        overview,
+        overview_dpi: dpi,
+    })
 }
 
 /// Picture detection on a raw strip overview (pure function, usable offline).
@@ -236,7 +284,12 @@ pub const DETECTED_MARGIN_MM: f64 = 1.5;
 
 /// Scan window for a detected picture: full film width, `margin_mm` of film before and
 /// after the picture along the film.
-pub fn params_for_detected(base: &ScanParams, f: &DetectedFrame, caps: &crate::protocol::Capabilities, margin_mm: f64) -> ScanParams {
+pub fn params_for_detected(
+    base: &ScanParams,
+    f: &DetectedFrame,
+    caps: &crate::protocol::Capabilities,
+    margin_mm: f64,
+) -> ScanParams {
     let max_len = caps.boundary_y as f64 * caps.unit_mm;
     let width_mm = caps.boundary_x as f64 * caps.unit_mm;
     let pitch_mm = caps.frame_offset as f64 * caps.unit_mm;
@@ -248,25 +301,36 @@ pub fn params_for_detected(base: &ScanParams, f: &DetectedFrame, caps: &crate::p
     ScanParams {
         frame: slot as u32 + 1,
         offset_mm: start - slot as f64 * pitch_mm,
-        area: Some(crate::scanner::AreaMm { x0: 0.0, x1: width_mm, y0: 0.0, y1: len }),
+        area: Some(crate::scanner::AreaMm {
+            x0: 0.0,
+            x1: width_mm,
+            y0: 0.0,
+            y1: len,
+        }),
         ..base.clone()
     }
 }
-
 
 /// Number of trailing rows where the film stopped moving (the scanner kept reading the
 /// same line). On the LS-40 + SA-21 this happens when a window runs past the end of
 /// the holder slot it started in. Stalled rows differ from each other only by sensor
 /// noise (≈0.3 %), picture rows by grain and content (several %).
 pub fn stalled_tail(raw: &RawImage) -> usize {
-    let (w, h, c) = (raw.width as usize, raw.height as usize, raw.channels.min(3) as usize);
+    let (w, h, c) = (
+        raw.width as usize,
+        raw.height as usize,
+        raw.channels.min(3) as usize,
+    );
     if h < 8 {
         return 0;
     }
     let ch = raw.channels as usize;
     let row_mean = |y: usize| -> f64 {
         let r = raw.row(y as u32);
-        (0..w).map(|x| (0..c).map(|k| r[x * ch + k] as f64).sum::<f64>()).sum::<f64>() / (w * c) as f64
+        (0..w)
+            .map(|x| (0..c).map(|k| r[x * ch + k] as f64).sum::<f64>())
+            .sum::<f64>()
+            / (w * c) as f64
     };
     let d: Vec<f64> = (0..h - 1)
         .map(|y| {
@@ -300,7 +364,11 @@ pub fn stalled_tail(raw: &RawImage) -> usize {
 /// noise, however far away it is, whereas real image rows drift away progressively
 /// (even in grainless, smooth areas). Returns the first stalled row, if any.
 pub fn stall_start(raw: &RawImage, from_row: usize) -> Option<usize> {
-    let (w, h, ch) = (raw.width as usize, raw.height as usize, raw.channels as usize);
+    let (w, h, ch) = (
+        raw.width as usize,
+        raw.height as usize,
+        raw.channels as usize,
+    );
     let c = ch.min(3);
     if h < 8 || from_row + 6 >= h {
         return None;
@@ -326,7 +394,10 @@ pub fn stall_start(raw: &RawImage, from_row: usize) -> Option<usize> {
         adj.sort_by(|a, b| a.partial_cmp(b).unwrap());
         let noise = adj[adj.len() / 2].max(1e-4);
         // every later row must stay within noise of row r0 (no drift) ...
-        let far = (r0 + 1..h).step_by(((h - r0) / 24).max(1)).map(|r| diff(r0, r)).fold(0f64, f64::max);
+        let far = (r0 + 1..h)
+            .step_by(((h - r0) / 24).max(1))
+            .map(|r| diff(r0, r))
+            .fold(0f64, f64::max);
         // ... and the rows before r0 must be moving (otherwise the stall started earlier)
         if far <= 2.5 * noise && (r0 == 0 || diff(r0 - 1, r0) > 0.0) {
             return Some(r0);
@@ -350,7 +421,10 @@ pub fn scan_span(
     let pitch_mm = caps.frame_offset as f64 * caps.unit_mm;
     let max_len = caps.boundary_y as f64 * caps.unit_mm;
     let slots = caps.frames.max(1) as i64;
-    let (ax0, ax1) = base.area.map(|a| (a.x0, a.x1)).unwrap_or((0.0, caps.boundary_x as f64 * caps.unit_mm));
+    let (ax0, ax1) = base
+        .area
+        .map(|a| (a.x0, a.x1))
+        .unwrap_or((0.0, caps.boundary_x as f64 * caps.unit_mm));
     let mut out: Option<RawImage> = None;
     let mut cur = y0_mm.max(0.0);
     let mut params = base.clone();
@@ -358,17 +432,28 @@ pub fn scan_span(
     while cur < y1_mm - 0.5 {
         pieces += 1;
         if pieces > 8 {
-            return Err(Error::Protocol("scan_span: no progress along the film".into()));
+            return Err(Error::Protocol(
+                "scan_span: no progress along the film".into(),
+            ));
         }
         let k = ((cur / pitch_mm).floor() as i64).clamp(0, slots - 1);
         let slot_end = (k + 1) as f64 * pitch_mm;
         // ask a little beyond the slot end: some positions travel slightly further
         // +0.5 mm: window heights are rounded down to whole lines
-        let len = (y1_mm - cur + 0.5).min(max_len).min(if k + 1 < slots { slot_end - cur + 1.5 } else { max_len });
+        let len = (y1_mm - cur + 0.5).min(max_len).min(if k + 1 < slots {
+            slot_end - cur + 1.5
+        } else {
+            max_len
+        });
         let p = ScanParams {
             frame: k as u32 + 1,
             offset_mm: cur - k as f64 * pitch_mm,
-            area: Some(crate::scanner::AreaMm { x0: ax0, x1: ax1, y0: 0.0, y1: len.max(0.5) }),
+            area: Some(crate::scanner::AreaMm {
+                x0: ax0,
+                x1: ax1,
+                y0: 0.0,
+                y1: len.max(0.5),
+            }),
             ..params.clone()
         };
         let raw = sc.scan(&p, progress)?;
@@ -378,7 +463,9 @@ pub fn scan_span(
         let slot_end_row = ((slot_end - cur) / mm_per_row).floor() as i64;
         let stalled = if k + 1 < slots && (slot_end_row as usize) < raw.height as usize + 1 {
             let from = (slot_end_row - (0.3 / mm_per_row) as i64).max(1) as usize;
-            stall_start(&raw, from).map(|r| raw.height as usize - r).unwrap_or(0)
+            stall_start(&raw, from)
+                .map(|r| raw.height as usize - r)
+                .unwrap_or(0)
         } else {
             0
         };
@@ -393,7 +480,9 @@ pub fn scan_span(
             cur + valid as f64 * mm_per_row
         );
         if valid == 0 {
-            return Err(Error::Protocol(format!("scanner did not move the film at {cur:.1} mm")));
+            return Err(Error::Protocol(format!(
+                "scanner did not move the film at {cur:.1} mm"
+            )));
         }
         if let Some(dir) = std::env::var_os("OCS_SAVE_PIECES") {
             // diagnostics: keep every raw piece to study joins offline
@@ -415,7 +504,11 @@ pub fn scan_span(
         if end >= y1_mm - 0.5 {
             break;
         }
-        let next = if stalled > 0 && end >= slot_end - 0.5 { slot_end } else { end };
+        let next = if stalled > 0 && end >= slot_end - 0.5 {
+            slot_end
+        } else {
+            end
+        };
         // start the next piece on the first piece's row grid, so the pieces can be
         // joined without a sub-row shift (one output row = several sensor lines)
         let rows = ((next - y0_mm.max(0.0)) / mm_per_row - 1e-6).ceil();
@@ -424,12 +517,22 @@ pub fn scan_span(
     let out = out.ok_or_else(|| Error::Protocol("scan_span: empty".into()))?;
     // exactly the requested stretch (pieces may overshoot by the rounding margin)
     let want = ((y1_mm - y0_mm.max(0.0)) / 25.4 * out.res_y as f64).round() as u32;
-    Ok(if out.height > want && want > 0 { out.crop(0, 0, out.width, want) } else { out })
+    Ok(if out.height > want && want > 0 {
+        out.crop(0, 0, out.width, want)
+    } else {
+        out
+    })
 }
 
 /// Append `next` (which starts at `next_mm` on the strip) below `prev` (which starts at
 /// `prev_mm`), aligning them on their overlap when there is one.
-fn join_rows(prev: &RawImage, next: &RawImage, prev_mm: f64, next_mm: f64, mm_per_row: f64) -> RawImage {
+fn join_rows(
+    prev: &RawImage,
+    next: &RawImage,
+    prev_mm: f64,
+    next_mm: f64,
+    mm_per_row: f64,
+) -> RawImage {
     let (w, c) = (prev.width.min(next.width) as usize, prev.channels as usize);
     let g = 1.min(c - 1); // green (or the only channel) for matching
     let n_prev = prev.height as i64;
@@ -467,14 +570,22 @@ fn join_rows(prev: &RawImage, next: &RawImage, prev_mm: f64, next_mm: f64, mm_pe
         }
         start = best.1;
         dx_best = best.2;
-        log::info!("join: overlap {} rows, aligned at prev row {} (expected {}), dx {}", overlap, start, expected, dx_best);
+        log::info!(
+            "join: overlap {} rows, aligned at prev row {} (expected {}), dx {}",
+            overlap,
+            start,
+            expected,
+            dx_best
+        );
     } else if n_prev > 0 && next.height > 0 {
         // no overlap: the rows meeting at the seam are nearly identical in content,
         // which still pins down the sideways shift
         let k = 3.min(next.height as usize).min(n_prev as usize);
         let mut best = (f64::MAX, 0i64);
         for dx in -DX..=DX {
-            let sad: f64 = (0..k).map(|r| sad_rows(n_prev as usize - 1 - r, r, dx)).sum();
+            let sad: f64 = (0..k)
+                .map(|r| sad_rows(n_prev as usize - 1 - r, r, dx))
+                .sum();
             if sad < best.0 {
                 best = (sad, dx);
             }
@@ -487,7 +598,14 @@ fn join_rows(prev: &RawImage, next: &RawImage, prev_mm: f64, next_mm: f64, mm_pe
     let gap = (expected - n_prev).max(0) as u32; // missing rows between the pieces
     let skip = (n_prev - start).max(0) as u32; // rows of `next` already present in `prev`
     let add = next.height.saturating_sub(skip);
-    let mut out = RawImage::new(prev.width, keep_prev + gap + add, prev.channels, prev.res_x, prev.res_y, prev.bits);
+    let mut out = RawImage::new(
+        prev.width,
+        keep_prev + gap + add,
+        prev.channels,
+        prev.res_x,
+        prev.res_y,
+        prev.bits,
+    );
     for y in 0..keep_prev {
         out.row_mut(y).copy_from_slice(prev.row(y));
     }
@@ -504,11 +622,16 @@ fn join_rows(prev: &RawImage, next: &RawImage, prev_mm: f64, next_mm: f64, mm_pe
     };
     for gi in 0..gap {
         // tiny unscannable gap between slots: repeat the nearest row
-        let src = if gi < gap / 2 { prev.row(n_prev as u32 - 1).to_vec() } else { shifted(skip.min(next.height - 1)) };
+        let src = if gi < gap / 2 {
+            prev.row(n_prev as u32 - 1).to_vec()
+        } else {
+            shifted(skip.min(next.height - 1))
+        };
         out.row_mut(keep_prev + gi).copy_from_slice(&src);
     }
     for y in 0..add {
-        out.row_mut(keep_prev + gap + y).copy_from_slice(&shifted(skip + y));
+        out.row_mut(keep_prev + gap + y)
+            .copy_from_slice(&shifted(skip + y));
     }
     out
 }
@@ -525,7 +648,12 @@ pub fn scan_detected(
     let width_mm = caps.boundary_x as f64 * caps.unit_mm;
     // whole film width: nothing is cropped across the film
     let p = ScanParams {
-        area: Some(crate::scanner::AreaMm { x0: 0.0, x1: width_mm, y0: 0.0, y1: 1.0 }),
+        area: Some(crate::scanner::AreaMm {
+            x0: 0.0,
+            x1: width_mm,
+            y0: 0.0,
+            y1: 1.0,
+        }),
         ..base.clone()
     };
     // autofocus on the middle of the picture (in the slot holding the picture centre)
@@ -539,5 +667,11 @@ pub fn scan_detected(
         sc.autofocus_at(x, y)?;
         p.focus = Focus::Keep;
     }
-    scan_span(sc, &p, (f.y0_mm - margin_mm).max(0.0), f.y1_mm + margin_mm, progress)
+    scan_span(
+        sc,
+        &p,
+        (f.y0_mm - margin_mm).max(0.0),
+        f.y1_mm + margin_mm,
+        progress,
+    )
 }

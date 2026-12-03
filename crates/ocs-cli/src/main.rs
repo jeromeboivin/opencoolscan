@@ -13,7 +13,11 @@ use ocs_core::sim::{FilmKind, SimConfig};
 use ocs_core::{transport, workflow, RawImage};
 
 #[derive(Parser)]
-#[command(name = "ocs", version, about = "OpenCoolScan — open-source Nikon Scan replacement for the Coolscan IV ED (LS-40)")]
+#[command(
+    name = "ocs",
+    version,
+    about = "OpenCoolScan — open-source Nikon Scan replacement for the Coolscan IV ED (LS-40)"
+)]
 struct Cli {
     /// Use the built-in simulated LS-40 instead of real hardware.
     #[arg(long, global = true)]
@@ -341,7 +345,12 @@ fn open(cli: &Cli) -> Result<Scanner> {
             SimFilm::Slide => FilmKind::Slide,
             SimFilm::Bw => FilmKind::BlackAndWhite,
         };
-        let env_u32 = |k: &str, d: u32| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+        let env_u32 = |k: &str, d: u32| {
+            std::env::var(k)
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(d)
+        };
         Scanner::open(Box::new(ocs_core::sim::open_sim(SimConfig {
             film,
             exposed_frames: env_u32("OCS_SIM_EXPOSED", 6),
@@ -353,9 +362,17 @@ fn open(cli: &Cli) -> Result<Scanner> {
         let f = found.first().context(
             "no Nikon Coolscan found on USB (is it powered on? try `ocs list`, or `ocs --sim ...` to test without hardware)",
         )?;
-        Scanner::open(Box::new(transport::NikonUsb::new(transport::usb::UsbPipe::open(f)?)))?
+        Scanner::open(Box::new(transport::NikonUsb::new(
+            transport::usb::UsbPipe::open(f)?,
+        )))?
     };
-    eprintln!("Connected: {} — {} {} rev {}", sc.describe(), sc.inquiry.vendor, sc.inquiry.product, sc.inquiry.revision);
+    eprintln!(
+        "Connected: {} — {} {} rev {}",
+        sc.describe(),
+        sc.inquiry.vendor,
+        sc.inquiry.product,
+        sc.inquiry.revision
+    );
     Ok(sc)
 }
 
@@ -404,7 +421,10 @@ fn parse_frames(s: &str, max: u32) -> Result<Vec<u32>> {
 }
 
 fn parse_floats(s: &str, n: usize) -> Result<Vec<f64>> {
-    let v: Vec<f64> = s.split(',').map(|x| x.trim().parse::<f64>()).collect::<std::result::Result<_, _>>()?;
+    let v: Vec<f64> = s
+        .split(',')
+        .map(|x| x.trim().parse::<f64>())
+        .collect::<std::result::Result<_, _>>()?;
     if v.len() != n {
         bail!("expected {n} comma separated numbers, got '{s}'");
     }
@@ -417,7 +437,10 @@ fn out_path(template: &Path, n: u32, multi: bool) -> PathBuf {
         PathBuf::from(s.replace("{n}", &n.to_string()))
     } else if multi {
         let stem = template.file_stem().unwrap_or_default().to_string_lossy();
-        let ext = template.extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_else(|| "tif".into());
+        let ext = template
+            .extension()
+            .map(|e| e.to_string_lossy().to_string())
+            .unwrap_or_else(|| "tif".into());
         template.with_file_name(format!("{stem}-{n}.{ext}"))
     } else {
         template.to_path_buf()
@@ -427,7 +450,13 @@ fn out_path(template: &Path, n: u32, multi: bool) -> PathBuf {
 fn save(img: &RawImage, path: &Path, eight_bit: bool) -> Result<()> {
     let fmt = Format::from_path(path, !eight_bit);
     output::save(img, path, fmt, 95)?;
-    eprintln!("saved {} ({}x{}, {} ch)", path.display(), img.width, img.height, img.channels);
+    eprintln!(
+        "saved {} ({}x{}, {} ch)",
+        path.display(),
+        img.width,
+        img.height,
+        img.channels
+    );
     Ok(())
 }
 
@@ -448,7 +477,10 @@ fn report(rep: &process::ProcessReport) {
         );
     }
     if let Some(b) = rep.film_base {
-        eprintln!("film base (transmission): R {:.3} G {:.3} B {:.3}", b[0], b[1], b[2]);
+        eprintln!(
+            "film base (transmission): R {:.3} G {:.3} B {:.3}",
+            b[0], b[1], b[2]
+        );
     }
 }
 
@@ -456,7 +488,10 @@ fn cmd_scan(cli: &Cli, a: &ScanArgs) -> Result<()> {
     let mut sc = open(cli)?;
     let settings = a.proc.settings(a.hw_negative);
     let wants_ir = settings.dust != DustMode::Off || a.proc.keep_ir || a.save_raw;
-    let mut exposure = Exposure { multiplier: a.gain, ..Default::default() };
+    let mut exposure = Exposure {
+        multiplier: a.gain,
+        ..Default::default()
+    };
     if let Some(e) = &a.exposure {
         let v = parse_floats(e, 3)?;
         exposure.r = v[0];
@@ -466,7 +501,12 @@ fn cmd_scan(cli: &Cli, a: &ScanArgs) -> Result<()> {
     let area = match &a.area {
         Some(s) => {
             let v = parse_floats(s, 4)?;
-            Some(AreaMm { x0: v[0], y0: v[1], x1: v[2], y1: v[3] })
+            Some(AreaMm {
+                x0: v[0],
+                y0: v[1],
+                x1: v[2],
+                y1: v[3],
+            })
         }
         None => None,
     };
@@ -499,7 +539,11 @@ fn cmd_scan(cli: &Cli, a: &ScanArgs) -> Result<()> {
         let mut pp = progress_printer("detect".into());
         let layout = workflow::detect_strip(&mut sc, &base, negative, &mut pp)?;
         eprintln!("{} picture(s) detected on the strip", layout.frames.len());
-        let sel = if a.frames == "1" { "all".to_string() } else { a.frames.clone() };
+        let sel = if a.frames == "1" {
+            "all".to_string()
+        } else {
+            a.frames.clone()
+        };
         let idx = parse_frames(&sel, layout.frames.len() as u32)?;
         idx.into_iter()
             .map(|i| {
@@ -509,9 +553,14 @@ fn cmd_scan(cli: &Cli, a: &ScanArgs) -> Result<()> {
                     f.y0_mm,
                     f.y1_mm,
                     f.length_mm(),
-                    if f.truncated { " [touches the holder end]" } else { "" }
+                    if f.truncated {
+                        " [touches the holder end]"
+                    } else {
+                        ""
+                    }
                 );
-                let mut p = workflow::params_for_detected(&base, f, &sc.caps, workflow::DETECTED_MARGIN_MM);
+                let mut p =
+                    workflow::params_for_detected(&base, f, &sc.caps, workflow::DETECTED_MARGIN_MM);
                 p.offset_mm += a.offset_mm;
                 if a.area.is_some() {
                     p.area = area;
@@ -522,7 +571,15 @@ fn cmd_scan(cli: &Cli, a: &ScanArgs) -> Result<()> {
     } else {
         parse_frames(&a.frames, sc.caps.frames)?
             .into_iter()
-            .map(|f| (f, ScanParams { frame: f, ..base.clone() }))
+            .map(|f| {
+                (
+                    f,
+                    ScanParams {
+                        frame: f,
+                        ..base.clone()
+                    },
+                )
+            })
             .collect()
     };
     let multi = jobs.len() > 1;
@@ -531,7 +588,13 @@ fn cmd_scan(cli: &Cli, a: &ScanArgs) -> Result<()> {
             p.focus = Focus::AutoCentre; // refocus each frame (film flatness varies)
         }
         let g = sc.geometry(&p)?;
-        eprintln!("frame {f}: {}x{} px at {} dpi{}", g.width, g.height, g.res_x, if wants_ir { " + IR" } else { "" });
+        eprintln!(
+            "frame {f}: {}x{} px at {} dpi{}",
+            g.width,
+            g.height,
+            g.res_x,
+            if wants_ir { " + IR" } else { "" }
+        );
         let mut pp = progress_printer(format!("frame {f}"));
         let raw = workflow::multi_pass(&mut sc, &p, a.passes, &mut |_pass, pr| pp(pr))?;
         let path = out_path(&a.output, f, multi);
@@ -581,14 +644,29 @@ fn main() -> Result<()> {
             let c = &sc.caps;
             println!("Model:            {}", sc.model.name());
             println!("Firmware:         {}", sc.inquiry.revision);
-            println!("Max resolution:   {} x {} dpi (min {} dpi)", c.res_x_max, c.res_y_max, c.res_x_min);
+            println!(
+                "Max resolution:   {} x {} dpi (min {} dpi)",
+                c.res_x_max, c.res_y_max, c.res_x_min
+            );
             println!("Resolutions:      {:?}", c.resolutions());
             println!("Bit depth:        {} bits", c.max_bits);
-            println!("Scan area:        {} x {} px ({:.1} x {:.1} mm)", c.boundary_x, c.boundary_y,
-                c.boundary_x as f64 * c.unit_mm, c.boundary_y as f64 * c.unit_mm);
+            println!(
+                "Scan area:        {} x {} px ({:.1} x {:.1} mm)",
+                c.boundary_x,
+                c.boundary_y,
+                c.boundary_x as f64 * c.unit_mm,
+                c.boundary_y as f64 * c.unit_mm
+            );
             println!("Frames in holder: {}", c.frames);
             println!("Focus range:      {}..{}", c.focus_min, c.focus_max);
-            println!("HW multisample:   {}", if sc.model.hw_multisample() { "yes" } else { "no (use --passes)" });
+            println!(
+                "HW multisample:   {}",
+                if sc.model.hw_multisample() {
+                    "yes"
+                } else {
+                    "no (use --passes)"
+                }
+            );
         }
         Cmd::Eject => {
             open(&cli)?.eject()?;
@@ -606,7 +684,10 @@ fn main() -> Result<()> {
                     println!("focus set to {}", sc.read_focus()?);
                 }
                 None => {
-                    let p = ScanParams { frame: *frame, ..Default::default() };
+                    let p = ScanParams {
+                        frame: *frame,
+                        ..Default::default()
+                    };
                     let g = sc.geometry(&p)?;
                     let v = sc.autofocus_at(g.x + g.real_width / 2, g.y + g.real_height / 2)?;
                     println!("autofocus position: {v}");
@@ -614,7 +695,11 @@ fn main() -> Result<()> {
             }
         }
         Cmd::Scan(a) => cmd_scan(&cli, a)?,
-        Cmd::Detect { positive, output, input } => {
+        Cmd::Detect {
+            positive,
+            output,
+            input,
+        } => {
             let t0 = std::time::Instant::now();
             // nominal slot pitch of the LS-40 strip adapter
             let (pitch_mm, slots) = (4351.0 * 25.4 / 2900.0, 6);
@@ -622,13 +707,28 @@ fn main() -> Result<()> {
                 Some(path) => {
                     let ov = output::load(path)?;
                     let frames = workflow::frames_on_overview(&ov, !*positive);
-                    workflow::StripLayout { frames, overview_dpi: ov.res_y, overview: ov }
+                    workflow::StripLayout {
+                        frames,
+                        overview_dpi: ov.res_y,
+                        overview: ov,
+                    }
                 }
                 None => {
                     let mut sc = open(&cli)?;
-                    let base = ScanParams { lines_per_read: 16, ..Default::default() };
-                    let l = workflow::detect_strip(&mut sc, &base, !*positive, &mut progress_printer("overview".into()))?;
-                    let rp = output.with_file_name(format!("{}-raw.tif", output.file_stem().unwrap_or_default().to_string_lossy()));
+                    let base = ScanParams {
+                        lines_per_read: 16,
+                        ..Default::default()
+                    };
+                    let l = workflow::detect_strip(
+                        &mut sc,
+                        &base,
+                        !*positive,
+                        &mut progress_printer("overview".into()),
+                    )?;
+                    let rp = output.with_file_name(format!(
+                        "{}-raw.tif",
+                        output.file_stem().unwrap_or_default().to_string_lossy()
+                    ));
                     save(&l.overview, &rp, false)?;
                     l
                 }
@@ -649,15 +749,25 @@ fn main() -> Result<()> {
                     f.length_mm(),
                     f.x1_mm - f.x0_mm,
                     nominal,
-                    if f.truncated { "  [touches holder end]" } else { "" }
+                    if f.truncated {
+                        "  [touches holder end]"
+                    } else {
+                        ""
+                    }
                 );
             }
             // overview image (raw, rotated for display) with outlines
             let mut ov = layout.overview.rgb();
             let k = layout.overview.res_y as f64 / 25.4;
             for f in &layout.frames {
-                let (x0, x1) = ((f.x0_mm * k) as u32, ((f.x1_mm * k) as u32).min(ov.width - 1));
-                let (y0, y1) = ((f.y0_mm * k) as u32, ((f.y1_mm * k) as u32).min(ov.height - 1));
+                let (x0, x1) = (
+                    (f.x0_mm * k) as u32,
+                    ((f.x1_mm * k) as u32).min(ov.width - 1),
+                );
+                let (y0, y1) = (
+                    (f.y0_mm * k) as u32,
+                    ((f.y1_mm * k) as u32).min(ov.height - 1),
+                );
                 for x in x0..=x1 {
                     for c in 0..3 {
                         ov.set(x, y0, c, if c == 0 { 65535 } else { 0 });
@@ -673,9 +783,17 @@ fn main() -> Result<()> {
             }
             save(&ov.transform(3, false), output, true)?;
         }
-        Cmd::Preview { output, frame, proc } => {
+        Cmd::Preview {
+            output,
+            frame,
+            proc,
+        } => {
             let mut sc = open(&cli)?;
-            let base = ScanParams { frame: *frame, auto_exposure: AutoExposure::WhiteBalance, ..Default::default() };
+            let base = ScanParams {
+                frame: *frame,
+                auto_exposure: AutoExposure::WhiteBalance,
+                ..Default::default()
+            };
             let raw = workflow::preview(&mut sc, &base, &mut progress_printer("preview".into()))?;
             let (img, rep) = process::process(&raw, &proc.settings(false));
             report(&rep);
@@ -684,7 +802,11 @@ fn main() -> Result<()> {
         Cmd::Thumbs { output, dpi, proc } => {
             let mut sc = open(&cli)?;
             std::fs::create_dir_all(output)?;
-            let base = ScanParams { bits: 8, auto_exposure: AutoExposure::WhiteBalance, ..Default::default() };
+            let base = ScanParams {
+                bits: 8,
+                auto_exposure: AutoExposure::WhiteBalance,
+                ..Default::default()
+            };
             let mut pp = progress_printer("thumbnails".into());
             let th = workflow::thumbnails(&mut sc, &base, *dpi, &mut |_f, p| pp(p))?;
             let s = proc.settings(false);
@@ -697,35 +819,73 @@ fn main() -> Result<()> {
             let sheet = contact_sheet(&processed);
             save(&sheet, &output.join("contact-sheet.png"), true)?;
         }
-        Cmd::Process { input, output, proc, eight_bit } => {
+        Cmd::Process {
+            input,
+            output,
+            proc,
+            eight_bit,
+        } => {
             let raw = output::load(input)?;
             let (img, rep) = process::process(&raw, &proc.settings(false));
             report(&rep);
             save(&img, output, *eight_bit)?;
         }
-        Cmd::Split { input, output, frame_mm, proc } => {
+        Cmd::Split {
+            input,
+            output,
+            frame_mm,
+            proc,
+        } => {
             let raw = output::load(input)?;
             let s = proc.settings(false);
             let rects = workflow::split_frames(&raw, s.film, s.hw_inverted, *frame_mm);
             std::fs::create_dir_all(output)?;
             for (i, r) in rects.iter().enumerate() {
                 eprintln!("frame {}: x {}..{} y {}..{}", i + 1, r.x0, r.x1, r.y0, r.y1);
-                let crop = raw.crop(r.x0 as u32, r.y0 as u32, r.width() as u32, r.height() as u32);
+                let crop = raw.crop(
+                    r.x0 as u32,
+                    r.y0 as u32,
+                    r.width() as u32,
+                    r.height() as u32,
+                );
                 let (img, _) = process::process(&crop, &s);
                 save(&img, &output.join(format!("frame-{}.tif", i + 1)), false)?;
             }
         }
-        Cmd::Unscratch { input, output: out, strength, polarity, horizontal, spots, mask, sensitivity, min_length, sixteen } => {
+        Cmd::Unscratch {
+            input,
+            output: out,
+            strength,
+            polarity,
+            horizontal,
+            spots,
+            mask,
+            sensitivity,
+            min_length,
+            sixteen,
+        } => {
             use ocs_core::process::scratch::{self, Direction, Polarity, ScratchParams};
             let raw = output::load(input)?;
-            eprintln!("loaded {} ({}x{}, {} ch, {} bit, {} dpi)", input.display(), raw.width, raw.height, raw.channels, raw.bits, raw.res_x);
+            eprintln!(
+                "loaded {} ({}x{}, {} ch, {} bit, {} dpi)",
+                input.display(),
+                raw.width,
+                raw.height,
+                raw.channels,
+                raw.bits,
+                raw.res_x
+            );
             let mut p = ScratchParams::for_dpi(raw.res_x, *strength);
             p.polarity = match polarity {
                 PolarityArg::Bright => Polarity::Bright,
                 PolarityArg::Dark => Polarity::Dark,
                 PolarityArg::Both => Polarity::Both,
             };
-            p.direction = if *horizontal { Direction::Horizontal } else { Direction::Vertical };
+            p.direction = if *horizontal {
+                Direction::Horizontal
+            } else {
+                Direction::Vertical
+            };
             if !*spots {
                 p.spot_size = 0;
             }
@@ -740,7 +900,11 @@ fn main() -> Result<()> {
             let (rep, m) = scratch::remove_scratches(&mut planes, &p);
             eprintln!(
                 "{} scratch track(s), {} px repaired; {} spot(s), {} px — {:.1}s",
-                rep.scratches, rep.scratch_pixels, rep.spots, rep.spot_pixels, t0.elapsed().as_secs_f32()
+                rep.scratches,
+                rep.scratch_pixels,
+                rep.spots,
+                rep.spot_pixels,
+                t0.elapsed().as_secs_f32()
             );
             let mut img = planes.to_raw(raw.res_x, raw.res_y);
             img.bits = raw.bits;
@@ -785,7 +949,16 @@ fn main() -> Result<()> {
 
 /// Simple contact sheet: thumbnails side by side (rotated so frames are landscape).
 fn contact_sheet(imgs: &[RawImage]) -> RawImage {
-    let imgs: Vec<RawImage> = imgs.iter().map(|i| if i.height > i.width { i.transform(3, false) } else { i.clone() }).collect();
+    let imgs: Vec<RawImage> = imgs
+        .iter()
+        .map(|i| {
+            if i.height > i.width {
+                i.transform(3, false)
+            } else {
+                i.clone()
+            }
+        })
+        .collect();
     let cols = 3usize;
     let rows = imgs.len().div_ceil(cols);
     let cw = imgs.iter().map(|i| i.width).max().unwrap_or(1);

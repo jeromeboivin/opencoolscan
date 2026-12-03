@@ -47,7 +47,9 @@ pub fn estimate_shift(reference: &RawImage, img: &RawImage, range: i32) -> (i32,
 pub fn average_passes(passes: &[RawImage], range: i32) -> RawImage {
     assert!(!passes.is_empty());
     let r = &passes[0];
-    let shifts: Vec<(i32, i32)> = std::iter::once((0, 0)).chain(passes[1..].iter().map(|p| estimate_shift(r, p, range))).collect();
+    let shifts: Vec<(i32, i32)> = std::iter::once((0, 0))
+        .chain(passes[1..].iter().map(|p| estimate_shift(r, p, range)))
+        .collect();
     log::debug!("multi-pass shifts: {shifts:?}");
     let mut out = r.clone();
     let c = r.channels as usize;
@@ -64,7 +66,12 @@ pub fn average_passes(passes: &[RawImage], range: i32) -> RawImage {
                         n += 1;
                     }
                 }
-                out.set(x as u32, y as u32, ch as u8, ((acc + n / 2) / n.max(1)) as u16);
+                out.set(
+                    x as u32,
+                    y as u32,
+                    ch as u8,
+                    ((acc + n / 2) / n.max(1)) as u16,
+                );
             }
         }
     }

@@ -42,12 +42,14 @@ impl RawImage {
 
     #[inline]
     pub fn px(&self, x: u32, y: u32, c: u8) -> u16 {
-        self.data[(y as usize * self.width as usize + x as usize) * self.channels as usize + c as usize]
+        self.data
+            [(y as usize * self.width as usize + x as usize) * self.channels as usize + c as usize]
     }
 
     #[inline]
     pub fn set(&mut self, x: u32, y: u32, c: u8, v: u16) {
-        let i = (y as usize * self.width as usize + x as usize) * self.channels as usize + c as usize;
+        let i =
+            (y as usize * self.width as usize + x as usize) * self.channels as usize + c as usize;
         self.data[i] = v;
     }
 
@@ -57,7 +59,12 @@ impl RawImage {
 
     /// Extract one channel as a separate plane.
     pub fn plane(&self, c: u8) -> Vec<u16> {
-        self.data.iter().skip(c as usize).step_by(self.channels as usize).copied().collect()
+        self.data
+            .iter()
+            .skip(c as usize)
+            .step_by(self.channels as usize)
+            .copied()
+            .collect()
     }
 
     /// Image without the infrared channel.
@@ -65,7 +72,14 @@ impl RawImage {
         if self.channels != 4 {
             return self.clone();
         }
-        let mut out = RawImage::new(self.width, self.height, 3, self.res_x, self.res_y, self.bits);
+        let mut out = RawImage::new(
+            self.width,
+            self.height,
+            3,
+            self.res_x,
+            self.res_y,
+            self.bits,
+        );
         for (o, i) in out.data.chunks_exact_mut(3).zip(self.data.chunks_exact(4)) {
             o.copy_from_slice(&i[..3]);
         }
@@ -90,7 +104,11 @@ impl RawImage {
     /// Rotate by multiples of 90° clockwise and/or mirror.
     pub fn transform(&self, quarter_turns: u8, flip_h: bool) -> RawImage {
         let q = quarter_turns % 4;
-        let (w, h) = if q % 2 == 1 { (self.height, self.width) } else { (self.width, self.height) };
+        let (w, h) = if q % 2 == 1 {
+            (self.height, self.width)
+        } else {
+            (self.width, self.height)
+        };
         let mut out = RawImage::new(w, h, self.channels, self.res_x, self.res_y, self.bits);
         if q % 2 == 1 {
             out.res_x = self.res_y;
@@ -122,7 +140,14 @@ impl RawImage {
         let w = (self.width / f).max(1);
         let h = (self.height / f).max(1);
         let c = self.channels as usize;
-        let mut out = RawImage::new(w, h, self.channels, self.res_x / f, self.res_y / f, self.bits);
+        let mut out = RawImage::new(
+            w,
+            h,
+            self.channels,
+            self.res_x / f,
+            self.res_y / f,
+            self.bits,
+        );
         for y in 0..h {
             for x in 0..w {
                 for ch in 0..c {
@@ -150,7 +175,12 @@ impl RawImage {
                 let v = (px[0] >> 8) as u8;
                 out.extend_from_slice(&[v, v, v, 255]);
             } else {
-                out.extend_from_slice(&[(px[0] >> 8) as u8, (px[1] >> 8) as u8, (px[2] >> 8) as u8, 255]);
+                out.extend_from_slice(&[
+                    (px[0] >> 8) as u8,
+                    (px[1] >> 8) as u8,
+                    (px[2] >> 8) as u8,
+                    255,
+                ]);
             }
         }
         out
