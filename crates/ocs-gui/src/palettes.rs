@@ -85,72 +85,75 @@ fn header(
     expanded: bool,
     enabled: Option<bool>,
 ) -> (bool, bool, Option<egui::Response>) {
+    let pl = theme::pal();
     let w = ui.available_width();
-    let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 21.0), Sense::click());
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 30.0), Sense::click());
     let p = ui.painter_at(r);
-    p.rect_filled(r, 0.0, theme::FACE);
-    theme::bevel(&p, r, true);
-    // disclosure triangle in its own small button
-    let tb = Rect::from_min_size(r.min + Vec2::new(2.0, 2.0), Vec2::new(15.0, 17.0));
-    theme::bevel(&p, tb, true);
-    theme::triangle(
-        &p,
-        tb.center(),
-        9.0,
-        if expanded { Dir::Down } else { Dir::Right },
-        Color32::BLACK,
-    );
-    let mut x = tb.right() + 4.0;
-    let mut toggled = false;
-    if let Some(on) = enabled {
-        let cb = Rect::from_min_size(Pos2::new(x, r.top() + 4.0), Vec2::splat(13.0));
-        p.rect_filled(cb, 0.0, Color32::WHITE);
-        theme::bevel(&p, cb, false);
-        if on {
-            p.add(egui::Shape::line(
-                vec![
-                    cb.min + Vec2::new(3.0, 6.5),
-                    cb.min + Vec2::new(5.5, 9.5),
-                    cb.min + Vec2::new(10.0, 3.5),
-                ],
-                Stroke::new(1.6, Color32::from_gray(0x30)),
-            ));
-        }
-        let cr = ui.interact(cb, ui.id().with((def.key, "toggle")), Sense::click());
-        toggled = cr.clicked();
-        x = cb.right() + 4.0;
+    if resp.hovered() {
+        p.rect_filled(r, theme::RADIUS, pl.surface2);
     }
+    theme::chevron(
+        &p,
+        Pos2::new(r.left() + 12.0, r.center().y),
+        8.0,
+        if expanded { Dir::Down } else { Dir::Right },
+        pl.text_dim,
+    );
     p.text(
-        Pos2::new(x, r.center().y),
+        Pos2::new(r.left() + 26.0, r.center().y),
         Align2::LEFT_CENTER,
         def.title,
-        FontId::proportional(12.0),
-        theme::TEXT,
+        FontId::proportional(13.0),
+        pl.text,
     );
+    let mut right = r.right() - 6.0;
     let mut menu = None;
     if def.menu {
-        let mb = Rect::from_min_size(
-            Pos2::new(r.right() - 19.0, r.top() + 3.0),
-            Vec2::new(15.0, 15.0),
-        );
+        let mb =
+            Rect::from_center_size(Pos2::new(right - 11.0, r.center().y), Vec2::new(24.0, 22.0));
         let mr = ui.interact(mb, ui.id().with((def.key, "menu")), Sense::click());
-        p.rect_filled(mb, 0.0, theme::FACE);
-        theme::bevel(&p, mb, true);
-        theme::triangle(
-            &p,
-            mb.center() + Vec2::new(0.0, 1.0),
+        if mr.hovered() {
+            p.rect_filled(mb, theme::RADIUS, pl.surface);
+        }
+        for i in -1..=1 {
+            p.circle_filled(
+                mb.center() + Vec2::new(i as f32 * 4.5, 0.0),
+                1.6,
+                pl.text_dim,
+            );
+        }
+        right = mb.left() - 4.0;
+        menu = Some(mr.on_hover_text("Settings"));
+    }
+    let mut toggled = false;
+    if let Some(on) = enabled {
+        // on/off switch
+        let sw =
+            Rect::from_center_size(Pos2::new(right - 14.0, r.center().y), Vec2::new(28.0, 16.0));
+        let cr = ui.interact(sw, ui.id().with((def.key, "toggle")), Sense::click());
+        p.rect_filled(sw, 8.0, if on { pl.accent } else { pl.surface2 });
+        p.rect_stroke(
+            sw,
             8.0,
-            Dir::Down,
-            theme::DARK_SHADOW,
+            Stroke::new(1.0, if on { pl.accent } else { pl.border }),
+            egui::StrokeKind::Inside,
         );
-        p.line_segment(
-            [
-                mb.center() + Vec2::new(-4.0, -4.0),
-                mb.center() + Vec2::new(4.0, -4.0),
-            ],
-            Stroke::new(1.0, theme::DARK_SHADOW),
+        let knob = if on {
+            sw.right() - 8.0
+        } else {
+            sw.left() + 8.0
+        };
+        p.circle_filled(
+            Pos2::new(knob, sw.center().y),
+            5.5,
+            if on { pl.on_accent } else { pl.text_dim },
         );
-        menu = Some(mr);
+        toggled = cr.clicked();
+        let _ = cr.on_hover_text(if on {
+            "On: click to turn off"
+        } else {
+            "Off: click to turn on"
+        });
     }
     let clicked_title = resp.clicked() && !toggled && menu.as_ref().is_none_or(|m| !m.clicked());
     (clicked_title, toggled, menu)
@@ -174,9 +177,9 @@ fn nslider(
         ui.allocate_ui(Vec2::new(76.0, 18.0), |ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(egui::RichText::new(label).color(if enabled {
-                    theme::LABEL
+                    theme::pal().text_dim
                 } else {
-                    theme::TEXT_DISABLED
+                    theme::pal().disabled
                 }));
             });
         });
@@ -190,15 +193,15 @@ fn nslider(
                     Sense::hover()
                 },
             );
-            theme::triangle(
+            theme::chevron(
                 ui.painter(),
                 r.center(),
-                10.0,
+                8.0,
                 d,
                 if enabled {
-                    theme::DARK_SHADOW
+                    theme::pal().text_dim
                 } else {
-                    theme::TEXT_DISABLED
+                    theme::pal().disabled
                 },
             );
             resp.clicked()
@@ -238,7 +241,7 @@ fn nslider(
             changed = true;
         }
         if !unit.is_empty() {
-            ui.label(egui::RichText::new(unit).color(theme::LABEL));
+            ui.label(egui::RichText::new(unit).color(theme::pal().text_dim));
         }
     });
     changed
@@ -298,10 +301,10 @@ impl App {
                             if self.st.expanded[i] {
                                 egui::Frame::new()
                                     .inner_margin(egui::Margin {
-                                        left: 6,
-                                        right: 6,
-                                        top: 6,
-                                        bottom: 8,
+                                        left: 10,
+                                        right: 8,
+                                        top: 4,
+                                        bottom: 10,
                                     })
                                     .show(ui, |ui| {
                                         ui.spacing_mut().item_spacing.y = 4.0;
@@ -408,11 +411,16 @@ impl App {
                 let r = theme::icon_button(ui, ic, 24.0, true, false, tip);
                 if self.cursor == c {
                     ui.painter().rect_filled(
-                        r.rect.shrink(1.0),
-                        0.0,
-                        Color32::from_rgba_unmultiplied(0x33, 0x99, 0xFF, 50),
+                        r.rect,
+                        theme::RADIUS,
+                        theme::pal().accent.gamma_multiply(0.25),
                     );
-                    theme::bevel(ui.painter(), r.rect, false);
+                    ui.painter().rect_stroke(
+                        r.rect,
+                        theme::RADIUS,
+                        Stroke::new(1.5, theme::pal().accent),
+                        egui::StrokeKind::Inside,
+                    );
                 }
                 if r.clicked() {
                     self.cursor = c;
@@ -429,7 +437,7 @@ impl App {
         ui.horizontal(|ui| {
             ui.checkbox(
                 &mut self.show_grid,
-                egui::RichText::new("Show grid").color(theme::LABEL),
+                egui::RichText::new("Show grid").color(theme::pal().text_dim),
             );
             ui.add_space(ui.available_width() - 56.0);
             if theme::icon_button(ui, Icon::FlipH, 24.0, true, false, "Flip Horizontal").clicked() {
@@ -529,7 +537,7 @@ impl App {
         ui.radio_value(
             &mut self.st.crop.mode,
             CropMode::KeepCrop,
-            egui::RichText::new("Keep this Crop").color(theme::LABEL),
+            egui::RichText::new("Keep this Crop").color(theme::pal().text_dim),
         );
         ui.horizontal(|ui| {
             ui.add_space(14.0);
@@ -545,7 +553,7 @@ impl App {
         ui.radio_value(
             &mut self.st.crop.mode,
             CropMode::KeepOutputSize,
-            egui::RichText::new("Keep this Output Size").color(theme::LABEL),
+            egui::RichText::new("Keep this Output Size").color(theme::pal().text_dim),
         );
         let en = self.st.crop.mode == CropMode::KeepOutputSize;
         ui.horizontal(|ui| {
@@ -571,7 +579,7 @@ impl App {
         ui.radio_value(
             &mut self.st.crop.mode,
             CropMode::KeepFileSize,
-            egui::RichText::new("Keep this File Size").color(theme::LABEL),
+            egui::RichText::new("Keep this File Size").color(theme::pal().text_dim),
         );
         ui.horizontal(|ui| {
             ui.add_space(14.0);
@@ -617,7 +625,7 @@ impl App {
                     "Scanner: {dpi} dpi, {pw} x {ph} pixels, {}",
                     crate::scan_window::human_size(self.output_bytes(self.frame))
                 ))
-                .color(theme::LABEL),
+                .color(theme::pal().text_dim),
             );
         });
     }
@@ -640,10 +648,10 @@ impl App {
         let ch = self.curves_channel;
         let hist = self.histogram[if ch == 0 { 3 } else { ch - 1 }].clone();
         let color = [
-            Color32::BLACK,
-            Color32::from_rgb(0xD0, 0, 0),
-            Color32::from_rgb(0, 0xA0, 0),
-            Color32::from_rgb(0, 0, 0xD0),
+            theme::pal().text,
+            Color32::from_rgb(0xF0, 0x55, 0x55),
+            Color32::from_rgb(0x4C, 0xC8, 0x6A),
+            Color32::from_rgb(0x4C, 0x8D, 0xFF),
         ][ch];
         let ramp_end = [
             Color32::WHITE,
@@ -673,7 +681,7 @@ impl App {
         if self.pick.is_some() {
             ui.small(
                 egui::RichText::new("Click on the preview image to sample the point.")
-                    .color(theme::LABEL),
+                    .color(theme::pal().text_dim),
             );
         }
     }
@@ -708,9 +716,10 @@ impl App {
                 theme::icon_button(ui, Icon::Down, 24.0, false, false, "Move down");
             });
             egui::Frame::new()
-                .fill(Color32::WHITE)
-                .stroke(Stroke::new(1.0, theme::SHADOW))
-                .inner_margin(egui::Margin::same(3))
+                .fill(theme::pal().canvas)
+                .corner_radius(theme::RADIUS)
+                .stroke(Stroke::new(1.0, theme::pal().border))
+                .inner_margin(egui::Margin::same(4))
                 .show(ui, |ui| {
                     ui.set_width(190.0);
                     ui.set_height(80.0);
@@ -761,7 +770,7 @@ impl App {
         let hist = self.histogram[3].clone();
         let o = curves::Options {
             histogram: if ch == 0 { Some(&hist) } else { None },
-            color: Color32::BLACK,
+            color: theme::pal().text,
             levels: ch == 0,
             pickers: false,
             enabled: en,
@@ -793,7 +802,7 @@ impl App {
         ui.horizontal(|ui| {
             ui.checkbox(
                 &mut self.st.enables.ice,
-                egui::RichText::new("Enable Digital ICE").color(theme::LABEL),
+                egui::RichText::new("Enable Digital ICE").color(theme::pal().text_dim),
             );
             let mut mode = self.ice_mode();
             ui.add_enabled_ui(self.st.enables.ice, |ui| {
@@ -811,21 +820,22 @@ impl App {
         if bw && self.st.enables.ice {
             ui.checkbox(
                 &mut self.st.proc.dust_on_bw,
-                egui::RichText::new("Chromogenic B&W film (XP2, BW400CN)").color(theme::LABEL),
+                egui::RichText::new("Chromogenic B&W film (XP2, BW400CN)")
+                    .color(theme::pal().text_dim),
             );
             if !self.st.proc.dust_on_bw {
                 ui.small(
                     egui::RichText::new(
                         "Silver B&W film is opaque in infrared: Digital ICE is skipped.",
                     )
-                    .color(Color32::from_rgb(0xA0, 0x50, 0)),
+                    .color(theme::pal().warning),
                 );
             }
         }
         theme::etched(ui);
         ui.checkbox(
             &mut self.st.enables.post_processing,
-            egui::RichText::new("Enable Post Processing").color(theme::LABEL),
+            egui::RichText::new("Enable Post Processing").color(theme::pal().text_dim),
         );
         let pp = self.st.enables.post_processing;
         let p = &mut self.st.proc;
@@ -839,7 +849,7 @@ impl App {
         }
         ui.checkbox(
             &mut self.st.enables.dee,
-            egui::RichText::new("Enable Digital DEE").color(theme::LABEL),
+            egui::RichText::new("Enable Digital DEE").color(theme::pal().text_dim),
         );
         let dee = self.st.enables.dee;
         let p = &mut self.st.proc;
@@ -855,7 +865,7 @@ impl App {
             theme::etched(ui);
             ui.label(
                 egui::RichText::new("Scratch and spot removal without infrared (OpenCoolScan)")
-                    .color(theme::LABEL)
+                    .color(theme::pal().text_dim)
                     .small(),
             );
             let mut us = (p.unscratch * 100.0).round();
@@ -884,7 +894,7 @@ impl App {
                 });
                 ui.checkbox(
                     &mut p.despot,
-                    egui::RichText::new("Spots").color(theme::LABEL),
+                    egui::RichText::new("Spots").color(theme::pal().text_dim),
                 );
             });
         }
@@ -998,7 +1008,7 @@ impl App {
         ui.add_space(8.0);
         ui.label(
             egui::RichText::new(format!("Not supported by the {name}."))
-                .color(theme::TEXT_DISABLED),
+                .color(theme::pal().disabled),
         );
         ui.add_space(8.0);
     }
@@ -1038,7 +1048,7 @@ impl App {
         if ui
             .checkbox(
                 &mut af,
-                egui::RichText::new("Auto focus before each scan").color(theme::LABEL),
+                egui::RichText::new("Auto focus before each scan").color(theme::pal().text_dim),
             )
             .changed()
         {
@@ -1111,7 +1121,7 @@ impl App {
                     );
                 });
         });
-        if ui.checkbox(&mut self.st.hw_negative, egui::RichText::new("Let the scanner invert negatives").color(theme::LABEL)).on_hover_text("Nikon's way; otherwise OpenCoolScan inverts in software from the film density (more control).").changed() {
+        if ui.checkbox(&mut self.st.hw_negative, egui::RichText::new("Let the scanner invert negatives").color(theme::pal().text_dim)).on_hover_text("Nikon's way; otherwise OpenCoolScan inverts in software from the film density (more control).").changed() {
             self.proc_dirty = true;
         }
     }

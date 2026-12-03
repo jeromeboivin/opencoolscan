@@ -119,7 +119,7 @@ pub fn editor(
                         ui.painter().rect_stroke(
                             r.rect,
                             0.0,
-                            Stroke::new(1.5, theme::SELECTION),
+                            Stroke::new(1.5, theme::pal().accent),
                             StrokeKind::Inside,
                         );
                     }
@@ -213,7 +213,7 @@ fn graph(
     let r = Rect::from_min_size(outer.min + Vec2::new(6.0, 2.0), Vec2::splat(GRAPH));
     let bar = Rect::from_min_size(Pos2::new(r.left(), r.bottom() + 3.0), Vec2::new(GRAPH, 6.0));
     let p = ui.painter_at(outer.expand(2.0));
-    p.rect_filled(r, 0.0, Color32::WHITE);
+    p.rect_filled(r, 4.0, theme::pal().graph);
     // histogram
     if st.show_histogram {
         if let Some(h) = o.histogram.filter(|h| h.len() >= 256) {
@@ -226,7 +226,7 @@ fn graph(
                         Pos2::new(x, r.bottom()),
                         Pos2::new(x, r.bottom() - t * GRAPH),
                     ],
-                    Stroke::new(1.0, Color32::from_gray(0xC8)),
+                    Stroke::new(1.0, theme::pal().text_dim.gamma_multiply(0.35)),
                 );
             }
         }
@@ -238,20 +238,20 @@ fn graph(
                 Pos2::new(r.left() + t * GRAPH, r.top()),
                 Pos2::new(r.left() + t * GRAPH, r.bottom()),
             ],
-            Stroke::new(1.0, Color32::from_gray(0xC0)),
+            Stroke::new(1.0, theme::pal().grid),
         );
         p.line_segment(
             [
                 Pos2::new(r.left(), r.top() + t * GRAPH),
                 Pos2::new(r.right(), r.top() + t * GRAPH),
             ],
-            Stroke::new(1.0, Color32::from_gray(0xC0)),
+            Stroke::new(1.0, theme::pal().grid),
         );
     }
     p.rect_stroke(
         r,
         0.0,
-        Stroke::new(1.0, Color32::BLACK),
+        Stroke::new(1.0, theme::pal().border),
         StrokeKind::Outside,
     );
     // ramp bar
@@ -282,7 +282,7 @@ fn graph(
     p.rect_stroke(
         bar,
         0.0,
-        Stroke::new(1.0, Color32::BLACK),
+        Stroke::new(1.0, theme::pal().border),
         StrokeKind::Outside,
     );
 
@@ -323,7 +323,7 @@ fn graph(
                     c + Vec2::new(-5.0, 4.0),
                 ],
                 fill,
-                Stroke::new(1.0, Color32::BLACK),
+                Stroke::new(1.0, theme::pal().text_dim),
             ));
         };
         up(in_b, Color32::BLACK);
@@ -337,7 +337,7 @@ fn graph(
                     c + Vec2::new(-4.0, 5.0),
                 ],
                 fill,
-                Stroke::new(1.0, Color32::BLACK),
+                Stroke::new(1.0, theme::pal().text_dim),
             ));
         };
         right(out_w, Color32::WHITE);
@@ -354,7 +354,7 @@ fn graph(
     let col = if o.enabled {
         o.color
     } else {
-        Color32::from_gray(0xA0)
+        theme::pal().disabled
     };
     p.add(Shape::line(line, Stroke::new(1.0, col)));
     let pts: Vec<Pos2> = curve
@@ -368,11 +368,19 @@ fn graph(
     for (i, q) in pts.iter().enumerate() {
         let sel = st.drag == Some(Handle::Point(i));
         let rr = Rect::from_center_size(*q, Vec2::splat(5.0));
-        p.rect_filled(rr, 0.0, if sel { Color32::BLACK } else { Color32::WHITE });
+        p.rect_filled(
+            rr,
+            0.0,
+            if sel {
+                theme::pal().accent
+            } else {
+                theme::pal().graph
+            },
+        );
         p.rect_stroke(
             rr,
             0.0,
-            Stroke::new(1.0, Color32::BLACK),
+            Stroke::new(1.0, theme::pal().text),
             StrokeKind::Inside,
         );
     }

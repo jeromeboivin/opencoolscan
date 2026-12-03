@@ -48,7 +48,7 @@ impl App {
                 }
                 ui.horizontal(|ui| {
                     let (r, _) = ui.allocate_exact_size(Vec2::splat(32.0), egui::Sense::hover());
-                    theme::icon(ui.painter(), r, theme::Icon::Warning, theme::TEXT);
+                    theme::icon(ui.painter(), r, theme::Icon::Warning, theme::pal().text);
                     ui.add(egui::Label::new(&msg).wrap());
                 });
                 ui.vertical_centered(|ui| {
@@ -107,7 +107,7 @@ impl App {
                         "Sample: {}",
                         n.name(n.next_index, ext_of(self.st.format))
                     ))
-                    .color(theme::LABEL),
+                    .color(theme::pal().text_dim),
                 );
             });
             theme::label(ui, "File Saving");
@@ -325,8 +325,9 @@ impl App {
             }
             let names = settings::saved_names();
             egui::Frame::new()
-                .fill(egui::Color32::WHITE)
-                .stroke(egui::Stroke::new(1.0, theme::SHADOW))
+                .fill(theme::pal().canvas)
+                .corner_radius(8.0)
+                .stroke(egui::Stroke::new(1.0, theme::pal().border))
                 .show(ui, |ui| {
                     ui.set_width(240.0);
                     ui.set_height(150.0);

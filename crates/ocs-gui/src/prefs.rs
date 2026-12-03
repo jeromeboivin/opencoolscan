@@ -31,35 +31,22 @@ pub struct PrefsDraft {
 }
 
 fn group(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui)) {
-    let frame = egui::Frame::new()
-        .stroke(Stroke::new(1.0, theme::SHADOW))
-        .inner_margin(egui::Margin {
-            left: 10,
-            right: 10,
-            top: 12,
-            bottom: 8,
+    ui.label(
+        egui::RichText::new(title)
+            .size(12.0)
+            .strong()
+            .color(theme::pal().text_dim),
+    );
+    egui::Frame::new()
+        .fill(theme::pal().surface)
+        .stroke(Stroke::new(1.0, theme::pal().border))
+        .corner_radius(8.0)
+        .inner_margin(egui::Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add(ui);
         });
-    let r = frame.show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        add(ui);
-    });
-    let rect = r.response.rect;
-    let galley = ui.painter().layout_no_wrap(
-        title.to_string(),
-        egui::FontId::proportional(12.0),
-        theme::TEXT,
-    );
-    let pos = Pos2::new(rect.left() + 8.0, rect.top() - galley.size().y / 2.0);
-    ui.painter().rect_filled(
-        Rect::from_min_size(
-            pos - Vec2::new(2.0, 0.0),
-            galley.size() + Vec2::new(4.0, 0.0),
-        ),
-        0.0,
-        theme::FACE,
-    );
-    ui.painter().galley(pos, galley, theme::TEXT);
-    ui.add_space(6.0);
+    ui.add_space(8.0);
 }
 
 fn before_scan(ui: &mut Ui, b: &mut BeforeScan) {
@@ -91,8 +78,8 @@ impl App {
             .title_bar(false)
             .collapsible(false)
             .resizable(false)
-            .fixed_size(Vec2::new(510.0, 412.0))
-            .default_pos(area.center() - Vec2::new(255.0, 210.0))
+            .fixed_size(Vec2::new(580.0, 460.0))
+            .default_pos(area.center() - Vec2::new(290.0, 240.0))
             .constrain_to(area)
             .show(ctx, |ui| {
                 if theme::title_bar(ui, "Preferences", true) {
@@ -101,17 +88,19 @@ impl App {
                 ui.horizontal_top(|ui| {
                     ui.vertical(|ui| {
                         ui.label("Category:");
-                        egui::Frame::new().fill(Color32::WHITE).stroke(Stroke::new(1.0, theme::SHADOW)).show(ui, |ui| {
-                            ui.set_width(112.0);
-                            ui.set_height(356.0);
-                            ui.spacing_mut().item_spacing.y = 0.0;
+                        egui::Frame::new().fill(theme::pal().canvas).corner_radius(8.0).inner_margin(egui::Margin::same(4)).stroke(Stroke::new(1.0, theme::pal().border)).show(ui, |ui| {
+                            ui.set_width(136.0);
+                            ui.set_height(372.0);
+                            ui.spacing_mut().item_spacing.y = 2.0;
                             for (i, c) in CATEGORIES.iter().enumerate() {
                                 let sel = self.dlg.prefs_category == i;
-                                let (r, resp) = ui.allocate_exact_size(Vec2::new(112.0, 15.0), Sense::click());
+                                let (r, resp) = ui.allocate_exact_size(Vec2::new(136.0, 26.0), Sense::click());
                                 if sel {
-                                    ui.painter().rect_filled(r, 0.0, theme::SELECTION);
+                                    ui.painter().rect_filled(r, 6.0, theme::pal().accent);
+                                } else if resp.hovered() {
+                                    ui.painter().rect_filled(r, 6.0, theme::pal().surface2);
                                 }
-                                ui.painter().text(r.left_center() + Vec2::new(3.0, 0.0), egui::Align2::LEFT_CENTER, *c, egui::FontId::proportional(12.0), if sel { Color32::WHITE } else { theme::TEXT });
+                                ui.painter().text(r.left_center() + Vec2::new(8.0, 0.0), egui::Align2::LEFT_CENTER, *c, egui::FontId::proportional(12.5), if sel { theme::pal().on_accent } else { theme::pal().text });
                                 if resp.clicked() {
                                     self.dlg.prefs_category = i;
                                 }
@@ -120,12 +109,14 @@ impl App {
                     });
                     ui.add_space(8.0);
                     ui.vertical(|ui| {
-                        ui.set_width(375.0);
-                        ui.set_height(340.0);
+                        ui.set_width(410.0);
+                        ui.set_height(380.0);
                         ui.add_space(14.0);
                         let p = &mut d.prefs;
                         match self.dlg.prefs_category {
                             0 => {
+                                ui.checkbox(&mut p.dark_theme, "Dark interface");
+                                ui.add_space(6.0);
                                 theme::label(ui, "Preview Gamma");
                                 gamma_chart(ui, p.preview_gamma);
                                 ui.horizontal(|ui| {
@@ -146,7 +137,7 @@ impl App {
                                         ui.selectable_value(&mut d.cms_tab, i, *t);
                                     }
                                 });
-                                egui::Frame::new().stroke(Stroke::new(1.0, theme::SHADOW)).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
+                                egui::Frame::new().stroke(Stroke::new(1.0, theme::pal().border)).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
                                     ui.set_width(350.0);
                                     ui.set_height(210.0);
                                     ui.add_enabled_ui(p.use_cms, |ui| match d.cms_tab {
@@ -173,7 +164,7 @@ impl App {
                             }
                             2 => {
                                 ui.label("Folder for Temporary Data:");
-                                ui.add(egui::Label::new(egui::RichText::new(p.temp_dir.display().to_string()).background_color(theme::FACE_DARK)).truncate());
+                                ui.add(egui::Label::new(egui::RichText::new(p.temp_dir.display().to_string()).background_color(theme::pal().surface2)).truncate());
                                 if ui.button("Change Location...").clicked() {
                                     if let Some(dir) = rfd::FileDialog::new().set_directory(&p.temp_dir).pick_folder() {
                                         p.temp_dir = dir;
@@ -181,7 +172,7 @@ impl App {
                                 }
                                 ui.add_space(6.0);
                                 ui.label("Folder for Scanned Images:");
-                                ui.add(egui::Label::new(egui::RichText::new(self.st.out_dir.display().to_string()).background_color(theme::FACE_DARK)).truncate());
+                                ui.add(egui::Label::new(egui::RichText::new(self.st.out_dir.display().to_string()).background_color(theme::pal().surface2)).truncate());
                                 if ui.button("Change Location...").on_hover_text("Also in File Saving Options").clicked() {
                                     if let Some(dir) = rfd::FileDialog::new().set_directory(&self.st.out_dir).pick_folder() {
                                         self.st.out_dir = dir;
@@ -250,7 +241,7 @@ impl App {
                                     ui.selectable_value(&mut d.adv_tab, 1, "Grayscale");
                                 });
                                 let a = &mut p.advanced;
-                                egui::Frame::new().stroke(Stroke::new(1.0, theme::SHADOW)).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
+                                egui::Frame::new().stroke(Stroke::new(1.0, theme::pal().border)).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
                                     ui.set_width(350.0);
                                     let rgb = d.adv_tab == 0;
                                     for (title, vals, master) in [("White point target", &mut a.white, true), ("Black point target", &mut a.black, true)] {
@@ -368,7 +359,7 @@ fn quality_label(q: u8) -> &'static str {
 fn gamma_chart(ui: &mut Ui, gamma: f32) {
     let (r, _) = ui.allocate_exact_size(Vec2::new(320.0, 76.0), Sense::hover());
     let p = ui.painter_at(r);
-    p.rect_filled(r, 0.0, Color32::from_gray(0x60));
+    p.rect_filled(r, 6.0, theme::pal().canvas);
     let inner = r.shrink(3.0);
     let cols = 6;
     let rows = 2;
@@ -401,5 +392,10 @@ fn gamma_chart(ui: &mut Ui, gamma: f32) {
             }
         }
     }
-    theme::bevel(&p, r, false);
+    p.rect_stroke(
+        r,
+        6.0,
+        Stroke::new(1.0, theme::pal().border),
+        StrokeKind::Inside,
+    );
 }

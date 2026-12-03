@@ -13,22 +13,25 @@ use crate::app::{disp_to_src, src_to_disp, App, Crop, Cursor, PreviewTab};
 use crate::settings::FilmKind;
 use crate::theme::{self, Dir, Icon};
 
-const CONTROL_W: f32 = 150.0;
+const CONTROL_W: f32 = 164.0;
 
 impl App {
     pub fn scan_window(&mut self, ctx: &egui::Context, area: Rect) {
         let title = self.device.as_ref().map(|d| d.title()).unwrap_or_default();
         let mut open = self.scan_window_open;
         let frame = egui::Frame::window(&ctx.style())
-            .fill(theme::SKIN)
-            .inner_margin(egui::Margin::same(2));
+            .fill(theme::pal().panel)
+            .inner_margin(egui::Margin::same(8));
         egui::Window::new(title.clone())
             .id(egui::Id::new("scan_window"))
             .title_bar(false)
             .frame(frame)
-            .default_pos(area.min + Vec2::new(250.0, 30.0))
-            .default_size(Vec2::new(780.0, 580.0))
-            .min_size(Vec2::new(560.0, 470.0))
+            .default_pos(area.min + Vec2::new(268.0, 12.0))
+            .default_size(Vec2::new(
+                (area.width() - 268.0 - 360.0).clamp(600.0, 880.0),
+                (area.height() - 30.0).clamp(600.0, 700.0),
+            ))
+            .min_size(Vec2::new(600.0, 600.0))
             .constrain_to(area)
             .resizable(true)
             .collapsible(false)
@@ -38,14 +41,14 @@ impl App {
                 }
                 self.help_text.clear();
                 let total = ui.available_rect_before_wrap();
-                let status_h = 20.0;
+                let status_h = 18.0;
                 let body = Rect::from_min_max(
                     total.min,
                     Pos2::new(total.max.x, total.max.y - status_h - 4.0),
                 );
                 let control = Rect::from_min_size(body.min, Vec2::new(CONTROL_W, body.height()));
                 let preview =
-                    Rect::from_min_max(Pos2::new(control.max.x + 6.0, body.min.y), body.max);
+                    Rect::from_min_max(Pos2::new(control.max.x + 8.0, body.min.y), body.max);
                 ui.allocate_rect(total, Sense::hover());
                 self.control_area(
                     &mut ui.new_child(egui::UiBuilder::new().max_rect(control)),
@@ -59,14 +62,12 @@ impl App {
                 let status =
                     Rect::from_min_max(Pos2::new(total.min.x, total.max.y - status_h), total.max);
                 let p = ui.painter();
-                p.rect_filled(status, 0.0, theme::SKIN_LIGHT);
-                theme::bevel(p, status, false);
                 p.text(
-                    status.left_center() + Vec2::new(5.0, 0.0),
+                    status.left_center() + Vec2::new(2.0, 1.0),
                     Align2::LEFT_CENTER,
                     &self.help_text,
                     FontId::proportional(11.5),
-                    Color32::BLACK,
+                    theme::pal().text_dim,
                 );
             });
         self.scan_window_open = open;
@@ -79,32 +80,27 @@ impl App {
     }
 
     fn control_area(&mut self, ui: &mut Ui, rect: Rect) {
-        // metallic body with the rounded notch of the Nikon skin
+        // control column: a rounded card
         let p = ui.painter().clone();
-        theme::vgradient(
-            &p,
-            rect,
-            theme::lerp(theme::SKIN, Color32::WHITE, 0.15),
-            theme::lerp(theme::SKIN, Color32::BLACK, 0.12),
-        );
+        p.rect_filled(rect, 10.0, theme::pal().control);
         p.rect_stroke(
             rect,
-            8.0,
-            Stroke::new(1.0, theme::SKIN_DARK),
+            10.0,
+            Stroke::new(1.0, theme::pal().border),
             StrokeKind::Inside,
         );
         let ready = self.ready();
         let connected = self.device.is_some();
-        ui.add_space(6.0);
+        ui.add_space(10.0);
         ui.horizontal(|ui| {
-            ui.add_space(14.0);
+            ui.add_space((CONTROL_W - 3.0 * 30.0 - 2.0 * 8.0) / 2.0);
             ui.spacing_mut().item_spacing.x = 8.0;
-            let r = theme::icon_button(ui, Icon::Eject, 26.0, ready, true, "Eject Film");
+            let r = theme::icon_button(ui, Icon::Eject, 30.0, ready, true, "Eject Film");
             self.hint(&r, "Eject the film or the film holder.");
             if r.clicked() {
                 self.do_eject();
             }
-            let r = theme::icon_button(ui, Icon::AutoFocus, 26.0, ready, true, "Auto Focus");
+            let r = theme::icon_button(ui, Icon::AutoFocus, 30.0, ready, true, "Auto Focus");
             self.hint(
                 &r,
                 "Focus the scanner on the focus point (center of the frame by default).",
@@ -112,35 +108,35 @@ impl App {
             if r.clicked() {
                 self.do_autofocus();
             }
-            let r = theme::icon_button(ui, Icon::AutoExposure, 26.0, ready, true, "Auto Exposure");
+            let r = theme::icon_button(ui, Icon::AutoExposure, 30.0, ready, true, "Auto Exposure");
             self.hint(&r, "Perform a preview with automatic exposure.");
             if r.clicked() {
                 self.do_autoexposure();
             }
         });
-        ui.add_space(2.0);
+        ui.add_space(4.0);
         ui.horizontal(|ui| {
-            ui.add_space(30.0);
+            ui.add_space((CONTROL_W - 2.0 * 30.0 - 8.0) / 2.0);
             ui.spacing_mut().item_spacing.x = 8.0;
             let has_view = self.view.is_some() || self.preview_cover() != Crop::FULL;
-            let r = theme::icon_button(ui, Icon::ZoomOut, 26.0, has_view, true, "Zoom Out");
+            let r = theme::icon_button(ui, Icon::ZoomOut, 30.0, has_view, true, "Zoom Out");
             self.hint(&r, "Zoom out to the whole frame.");
             if r.clicked() {
                 self.zoom_out();
             }
             let has_crop = self.crops.get(&self.frame).is_some_and(|c| !c.is_full());
-            let r = theme::icon_button(ui, Icon::ZoomIn, 26.0, has_crop && self.preview_tex.is_some(), true, "Zoom In");
+            let r = theme::icon_button(ui, Icon::ZoomIn, 30.0, has_crop && self.preview_tex.is_some(), true, "Zoom In");
             self.hint(&r, "Zoom in on the crop selected in the preview area (re-previewed at a higher resolution).");
             if r.clicked() {
                 self.zoom_in();
             }
         });
-        ui.add_space(6.0);
-        let w = CONTROL_W - 16.0;
+        ui.add_space(10.0);
+        let w = CONTROL_W - 20.0;
         ui.horizontal(|ui| {
-            ui.add_space(8.0);
+            ui.add_space(10.0);
             ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 4.0;
+                ui.spacing_mut().item_spacing.y = 6.0;
                 let r = theme::skin_combo(ui, "Settings", w, connected);
                 self.hint(&r, "Save, reset and load scan window settings.");
                 let id = ui.make_persistent_id("settings_menu");
@@ -211,9 +207,9 @@ impl App {
                 );
             });
         });
-        ui.add_space(4.0);
+        ui.add_space(8.0);
         ui.horizontal(|ui| {
-            ui.add_space(10.0);
+            ui.add_space((CONTROL_W - 3.0 * 40.0 - 2.0 * 6.0) / 2.0);
             ui.spacing_mut().item_spacing.x = 0.0;
             let r = theme::gem_button(
                 ui,
@@ -226,13 +222,13 @@ impl App {
             if r.clicked() {
                 self.dlg.prefs = true;
             }
-            ui.add_space(5.0);
+            ui.add_space(6.0);
             let r = theme::gem_button(ui, "Help", Color32::from_rgb(0x30, 0xC0, 0xA8), true, false);
             self.hint(&r, "Show information about OpenCoolScan.");
             if r.clicked() {
                 self.dlg.about = true;
             }
-            ui.add_space(5.0);
+            ui.add_space(6.0);
             let r = theme::gem_button(ui, "Tools", Color32::from_rgb(0xB0, 0x50, 0xC8), true, true);
             self.hint(&r, "Display the Tool Palette or the progress window.");
             let id = ui.make_persistent_id("tools_menu");
@@ -265,13 +261,13 @@ impl App {
                 },
             );
         });
-        ui.add_space(4.0);
+        ui.add_space(8.0);
         self.info_panel(ui);
         // Preview / Scan
-        let bottom = Rect::from_min_max(Pos2::new(rect.min.x, rect.max.y - 66.0), rect.max);
+        let bottom = Rect::from_min_max(Pos2::new(rect.min.x, rect.max.y - 76.0), rect.max);
         let mut b = ui.new_child(egui::UiBuilder::new().max_rect(bottom));
         b.horizontal(|ui| {
-            ui.add_space(12.0);
+            ui.add_space((CONTROL_W - 2.0 * 58.0 - 18.0) / 2.0);
             let busy_preview = self.busy && self.task.contains("preview");
             let r = theme::round_button(ui, "Preview", ready, busy_preview);
             self.hint(
@@ -281,7 +277,7 @@ impl App {
             if r.clicked() {
                 self.do_preview();
             }
-            ui.add_space(14.0);
+            ui.add_space(18.0);
             let busy_scan =
                 self.busy && (self.task.contains("scan") || self.task.contains("Batch"));
             let r = theme::round_button(ui, "Scan", ready, busy_scan);
@@ -301,24 +297,14 @@ impl App {
     }
 
     fn info_panel(&mut self, ui: &mut Ui) {
-        let w = CONTROL_W - 16.0;
-        let h = (ui.available_height() - 74.0).max(80.0);
+        let w = CONTROL_W - 20.0;
+        let h = (ui.available_height() - 88.0).max(80.0);
         ui.horizontal(|ui| {
-            ui.add_space(8.0);
+            ui.add_space(10.0);
             let (r, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
             let p = ui.painter_at(r);
-            p.rect_filled(r, 0.0, theme::SKIN_PANEL);
-            // fine grid like the Nikon skin
-            let mut y = r.top() + 4.0;
-            while y < r.bottom() {
-                p.line_segment(
-                    [Pos2::new(r.left(), y), Pos2::new(r.right(), y)],
-                    Stroke::new(1.0, Color32::from_gray(0x5E)),
-                );
-                y += 6.0;
-            }
-            theme::bevel(&p, r, false);
-            let text_rect = r.shrink(5.0);
+            theme::card(&p, r, theme::pal().info_bg);
+            let text_rect = r.shrink(8.0);
             let mut lines: Vec<(String, String)> = vec![];
             let (pw, ph) = self.output_px(self.frame);
             lines.push(("W:".into(), pw.to_string()));
@@ -351,7 +337,7 @@ impl App {
             ));
             lines.push((
                 "Digital ICE:".into(),
-                match pr.dust {
+                match self.effective_proc(false).dust {
                     DustMode::Off => "Off".into(),
                     d => d.label().to_string(),
                 },
@@ -385,53 +371,70 @@ impl App {
                 },
             ));
             let font = FontId::proportional(11.0);
-            let mut y = text_rect.top() + 18.0;
-            theme::icon(
-                &p,
-                Rect::from_min_size(text_rect.min, Vec2::splat(14.0)),
-                Icon::Histogram,
-                theme::INFO_TEXT,
+            let pl = theme::pal();
+            p.text(
+                text_rect.left_top(),
+                Align2::LEFT_TOP,
+                "INFORMATION",
+                FontId::proportional(9.5),
+                pl.text_dim,
             );
+            let mut y = text_rect.top() + 20.0;
             for (k, v) in &lines {
-                if y > text_rect.bottom() - 26.0 {
+                if y > text_rect.bottom() - 30.0 {
                     break;
                 }
                 p.text(
-                    Pos2::new(text_rect.center().x + 10.0, y),
-                    Align2::RIGHT_CENTER,
-                    k,
+                    Pos2::new(text_rect.left(), y),
+                    Align2::LEFT_CENTER,
+                    k.trim_end_matches(':'),
                     font.clone(),
-                    theme::INFO_TEXT,
+                    pl.text_dim,
                 );
                 p.text(
-                    Pos2::new(text_rect.center().x + 14.0, y),
-                    Align2::LEFT_CENTER,
+                    Pos2::new(text_rect.right(), y),
+                    Align2::RIGHT_CENTER,
                     v,
                     font.clone(),
-                    theme::INFO_TEXT,
+                    if v == "Off" || v == "Neutral" {
+                        pl.disabled
+                    } else {
+                        pl.text
+                    },
                 );
                 y += 13.0;
             }
+            p.line_segment(
+                [
+                    Pos2::new(text_rect.left(), text_rect.bottom() - 26.0),
+                    Pos2::new(text_rect.right(), text_rect.bottom() - 26.0),
+                ],
+                Stroke::new(1.0, pl.border),
+            );
             // R G B under the cursor
             let rgb = self.cursor_rgb;
+            let chan = [
+                Color32::from_rgb(0xFF, 0x6B, 0x6B),
+                Color32::from_rgb(0x5C, 0xD6, 0x7A),
+                Color32::from_rgb(0x5C, 0x9D, 0xFF),
+            ];
             for (i, l) in ["R", "G", "B"].iter().enumerate() {
-                let x = text_rect.left() + 10.0 + i as f32 * (text_rect.width() - 20.0) / 2.0;
+                let x = text_rect.left() + 12.0 + i as f32 * (text_rect.width() - 24.0) / 2.0;
                 p.text(
-                    Pos2::new(x, text_rect.bottom() - 6.0),
+                    Pos2::new(x, text_rect.bottom() - 4.0),
                     Align2::CENTER_CENTER,
                     l,
-                    font.clone(),
-                    theme::INFO_TEXT,
+                    FontId::proportional(9.5),
+                    chan[i],
                 );
-                if let Some(c) = rgb {
-                    p.text(
-                        Pos2::new(x, text_rect.bottom() - 19.0),
-                        Align2::CENTER_CENTER,
-                        c[i].to_string(),
-                        font.clone(),
-                        theme::INFO_TEXT,
-                    );
-                }
+                let v = rgb.map(|c| c[i].to_string()).unwrap_or_else(|| "-".into());
+                p.text(
+                    Pos2::new(x, text_rect.bottom() - 16.0),
+                    Align2::CENTER_CENTER,
+                    v,
+                    font.clone(),
+                    pl.text,
+                );
             }
             if resp.hovered() {
                 self.help_text =
@@ -484,42 +487,38 @@ impl App {
 
     fn preview_panel(&mut self, ui: &mut Ui, rect: Rect, ctx: &egui::Context) {
         let p = ui.painter().clone();
-        // tabs
-        let tab_h = 18.0;
-        let drawer_tab_w = if self.strip_adapter() { 14.0 } else { 0.0 };
-        let mut x = rect.left() + drawer_tab_w + 6.0;
-        for (t, label) in [
+        let pl = theme::pal();
+        // Processed / Natural: a segmented control
+        let tab_h = 24.0;
+        let seg_w = 86.0;
+        let seg = Rect::from_min_size(rect.min, Vec2::new(seg_w * 2.0, tab_h));
+        p.rect_filled(seg, 8.0, pl.surface);
+        p.rect_stroke(seg, 8.0, Stroke::new(1.0, pl.border), StrokeKind::Inside);
+        for (i, (t, label)) in [
             (PreviewTab::Processed, "Processed"),
             (PreviewTab::Natural, "Natural"),
-        ] {
-            let w = 64.0;
-            let r = Rect::from_min_size(Pos2::new(x, rect.top()), Vec2::new(w, tab_h));
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let r = Rect::from_min_size(
+                Pos2::new(seg.left() + i as f32 * seg_w, seg.top()),
+                Vec2::new(seg_w, tab_h),
+            )
+            .shrink(2.0);
             let resp = ui.interact(r, ui.id().with(label), Sense::click());
             let active = self.tab == t;
-            p.rect_filled(
-                r,
-                egui::CornerRadius {
-                    nw: 3,
-                    ne: 3,
-                    sw: 0,
-                    se: 0,
-                },
-                if active {
-                    theme::SKIN_LIGHT
-                } else {
-                    theme::SKIN_DARK
-                },
-            );
+            if active {
+                p.rect_filled(r, 6.0, pl.accent);
+            } else if resp.hovered() {
+                p.rect_filled(r, 6.0, pl.surface2);
+            }
             p.text(
                 r.center(),
                 Align2::CENTER_CENTER,
                 label,
-                FontId::proportional(11.0),
-                if active {
-                    Color32::from_gray(0x30)
-                } else {
-                    Color32::from_gray(0xD8)
-                },
+                FontId::proportional(12.0),
+                if active { pl.on_accent } else { pl.text_dim },
             );
             if resp.clicked() && !active {
                 self.tab = t;
@@ -532,31 +531,46 @@ impl App {
                     "Show the preview without the image enhancements of the tool palette.".into()
                 };
             }
-            x += w + 2.0;
         }
-        let body = Rect::from_min_max(Pos2::new(rect.left(), rect.top() + tab_h), rect.max);
-        p.rect_filled(body, 2.0, theme::SKIN_PANEL);
-        // thumbnail drawer tab
-        let mut inner = body.shrink(6.0);
+        let body = Rect::from_min_max(Pos2::new(rect.left(), rect.top() + tab_h + 8.0), rect.max);
+        p.rect_filled(body, 10.0, pl.control);
+        p.rect_stroke(body, 10.0, Stroke::new(1.0, pl.border), StrokeKind::Inside);
+        let mut inner = body.shrink(8.0);
+        // thumbnail drawer handle
         if self.strip_adapter() {
             let tab = Rect::from_min_size(
-                Pos2::new(body.left() + 1.0, body.top() + 4.0),
-                Vec2::new(drawer_tab_w - 2.0, 80.0),
+                Pos2::new(body.left() + 6.0, body.top() + 8.0),
+                Vec2::new(16.0, 64.0),
             );
             let resp = ui.interact(tab, ui.id().with("drawer_tab"), Sense::click());
-            theme::vgradient(&p, tab, Color32::from_gray(0xB0), Color32::from_gray(0x70));
+            p.rect_filled(
+                tab,
+                8.0,
+                if resp.hovered() || self.drawer_open {
+                    pl.surface2
+                } else {
+                    pl.surface
+                },
+            );
             p.rect_stroke(
                 tab,
-                2.0,
-                Stroke::new(1.0, Color32::from_gray(0x30)),
+                8.0,
+                Stroke::new(1.0, if resp.hovered() { pl.accent } else { pl.border }),
                 StrokeKind::Inside,
             );
-            for i in 0..5 {
-                let c = Rect::from_center_size(
-                    Pos2::new(tab.center().x, tab.top() + 12.0 + i as f32 * 13.0),
-                    Vec2::splat(6.0),
+            theme::chevron(
+                &p,
+                Pos2::new(tab.center().x, tab.top() + 13.0),
+                7.0,
+                if self.drawer_open { Dir::Up } else { Dir::Down },
+                pl.text_dim,
+            );
+            for i in 0..3 {
+                p.circle_filled(
+                    Pos2::new(tab.center().x, tab.top() + 30.0 + i as f32 * 8.0),
+                    1.6,
+                    pl.text_dim,
                 );
-                p.rect_filled(c, 0.0, Color32::from_gray(0x30));
             }
             if resp.clicked() {
                 self.drawer_open = !self.drawer_open;
@@ -566,23 +580,22 @@ impl App {
                     "Show or hide the thumbnail drawer, to select the frames to preview or scan."
                         .into();
             }
-            inner.min.x = body.left() + drawer_tab_w + 4.0;
+            inner.min.x = tab.right() + 6.0;
             if self.drawer_open {
-                let dh = if self.drawer_thumbs { 108.0 } else { 30.0 };
+                let dh = if self.drawer_thumbs { 112.0 } else { 34.0 };
                 let drawer = Rect::from_min_size(inner.min, Vec2::new(inner.width(), dh));
                 self.drawer(
                     &mut ui.new_child(egui::UiBuilder::new().max_rect(drawer)),
                     drawer,
                     ctx,
                 );
-                inner.min.y += dh + 4.0;
+                inner.min.y += dh + 6.0;
             }
         }
         // rulers + preview image
         let ruler = 16.0;
         let canvas = Rect::from_min_max(inner.min + Vec2::new(ruler, ruler), inner.max);
-        p.rect_filled(canvas, 0.0, theme::PREVIEW_BG);
-        theme::bevel(&p, canvas, false);
+        p.rect_filled(canvas, 6.0, pl.canvas);
         self.refresh_preview(ctx);
         let Some(tex) = self.preview_tex.clone() else {
             let msg = if self.busy {
@@ -597,7 +610,7 @@ impl App {
                 Align2::CENTER_CENTER,
                 msg,
                 FontId::proportional(13.0),
-                Color32::from_gray(0x50),
+                theme::pal().text_dim,
             );
             self.rulers(&p, inner, canvas, None, (1.0, 1.0));
             return;
@@ -933,15 +946,9 @@ impl App {
             Pos2::new(inner.left(), canvas.top()),
             Pos2::new(canvas.left(), canvas.bottom()),
         );
-        for r in [top, left] {
-            p.rect_filled(r, 0.0, Color32::from_gray(0xE8));
-            p.rect_stroke(
-                r,
-                0.0,
-                Stroke::new(1.0, Color32::from_gray(0x70)),
-                StrokeKind::Inside,
-            );
-        }
+        let pl = theme::pal();
+        let (tick, minor_tick) = (pl.text_dim, pl.disabled);
+        // rulers: no box, just ticks on the card
         let Some(img) = img else { return };
         let (w, h) = self.output_px(self.frame);
         let crop_frac = {
@@ -961,7 +968,7 @@ impl App {
         // pixels of the final scan across the whole preview
         let full_w = w as f32 / crop_frac.0.max(1e-3) * frac.0;
         let full_h = h as f32 / crop_frac.1.max(1e-3) * frac.1;
-        let font = FontId::proportional(8.5);
+        let font = FontId::proportional(9.0);
         for (horizontal, span_px, a, b) in [
             (true, full_w, img.left(), img.right()),
             (false, full_h, img.top(), img.bottom()),
@@ -976,27 +983,33 @@ impl App {
                 let t = a + v / span_px * len;
                 if horizontal {
                     p.line_segment(
-                        [Pos2::new(t, top.bottom() - 6.0), Pos2::new(t, top.bottom())],
-                        Stroke::new(1.0, Color32::BLACK),
+                        [
+                            Pos2::new(t, top.bottom() - 6.0),
+                            Pos2::new(t, top.bottom() - 1.0),
+                        ],
+                        Stroke::new(1.0, tick),
                     );
                     p.text(
-                        Pos2::new(t + 2.0, top.top() + 1.0),
+                        Pos2::new(t + 2.0, top.top()),
                         Align2::LEFT_TOP,
                         format!("{}", v as u32),
                         font.clone(),
-                        Color32::BLACK,
+                        tick,
                     );
                 } else {
                     p.line_segment(
-                        [Pos2::new(left.right() - 6.0, t), Pos2::new(left.right(), t)],
-                        Stroke::new(1.0, Color32::BLACK),
+                        [
+                            Pos2::new(left.right() - 6.0, t),
+                            Pos2::new(left.right() - 1.0, t),
+                        ],
+                        Stroke::new(1.0, tick),
                     );
                     p.text(
-                        Pos2::new(left.left() + 1.0, t + 1.0),
+                        Pos2::new(left.left(), t + 1.0),
                         Align2::LEFT_TOP,
                         format!("{}", v as u32 / 100),
                         font.clone(),
-                        Color32::BLACK,
+                        tick,
                     );
                 }
                 let minor = step / 5.0;
@@ -1009,17 +1022,17 @@ impl App {
                         p.line_segment(
                             [
                                 Pos2::new(tt, top.bottom() - 3.0),
-                                Pos2::new(tt, top.bottom()),
+                                Pos2::new(tt, top.bottom() - 1.0),
                             ],
-                            Stroke::new(1.0, Color32::from_gray(0x50)),
+                            Stroke::new(1.0, minor_tick),
                         );
                     } else {
                         p.line_segment(
                             [
                                 Pos2::new(left.right() - 3.0, tt),
-                                Pos2::new(left.right(), tt),
+                                Pos2::new(left.right() - 1.0, tt),
                             ],
-                            Stroke::new(1.0, Color32::from_gray(0x50)),
+                            Stroke::new(1.0, minor_tick),
                         );
                     }
                 }
@@ -1030,13 +1043,8 @@ impl App {
 
     fn drawer(&mut self, ui: &mut Ui, rect: Rect, ctx: &egui::Context) {
         let p = ui.painter().clone();
-        p.rect_filled(rect, 2.0, Color32::from_gray(0x6A));
-        p.rect_stroke(
-            rect,
-            2.0,
-            Stroke::new(1.0, Color32::from_gray(0x30)),
-            StrokeKind::Inside,
-        );
+        let pl = theme::pal();
+        p.rect_filled(rect, 8.0, pl.canvas);
         // refresh thumbnail textures
         let s = self.preview_settings(self.tab == PreviewTab::Natural);
         for (f, t) in self.thumbs.iter_mut() {
@@ -1053,10 +1061,13 @@ impl App {
                 t.dirty = false;
             }
         }
-        let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink(4.0)));
+        let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink(5.0)));
         let mut clicked: Option<(u32, egui::Modifiers)> = None;
         ui.horizontal(|ui| {
-            let r = theme::icon_button(ui, Icon::Thumbnails, 20.0, true, true, "View Thumbnails");
+            let r = theme::icon_button(ui, Icon::Thumbnails, 24.0, true, true, "View Thumbnails");
+            if self.drawer_thumbs {
+                ui.painter().rect_stroke(r.rect, theme::RADIUS, Stroke::new(1.5, pl.accent), StrokeKind::Inside);
+            }
             if r.clicked() {
                 self.drawer_thumbs = !self.drawer_thumbs;
                 if self.drawer_thumbs && self.thumbs.is_empty() {
@@ -1072,11 +1083,14 @@ impl App {
                     for f in 1..=self.n_frames() {
                         let sel = self.selected.contains(&f) || (self.selected.is_empty() && f == self.frame);
                         let r = if self.drawer_thumbs {
-                            let h = rect.height() - 16.0;
+                            let h = rect.height() - 14.0;
                             let (r, resp) = ui.allocate_exact_size(Vec2::new(h * 0.68 + 8.0, h), Sense::click());
-                            let pp = ui.painter_at(r);
-                            pp.rect_filled(r, 2.0, if sel { theme::SELECTION } else { Color32::from_gray(0x50) });
-                            let inner = r.shrink(4.0);
+                            let pp = ui.painter_at(r.expand(1.0));
+                            pp.rect_filled(r, 6.0, if resp.hovered() { pl.surface2 } else { pl.surface });
+                            if sel {
+                                pp.rect_stroke(r, 6.0, Stroke::new(2.0, pl.accent), StrokeKind::Inside);
+                            }
+                            let inner = r.shrink(5.0);
                             match self.thumbs.get(&f).and_then(|t| t.tex.clone()) {
                                 Some(tex) => {
                                     let ts = tex.size_vec2();
@@ -1085,17 +1099,16 @@ impl App {
                                     pp.image(tex.id(), ir, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
                                 }
                                 None => {
-                                    pp.rect_filled(Rect::from_min_max(inner.min, Pos2::new(inner.max.x, inner.max.y - 12.0)), 0.0, Color32::from_gray(0x3A));
+                                    pp.rect_filled(Rect::from_min_max(inner.min, Pos2::new(inner.max.x, inner.max.y - 12.0)), 4.0, pl.canvas);
                                 }
                             }
-                            pp.text(Pos2::new(inner.center().x, inner.bottom() - 5.0), Align2::CENTER_CENTER, f.to_string(), FontId::proportional(10.0), Color32::WHITE);
+                            pp.text(Pos2::new(inner.center().x, inner.bottom() - 4.0), Align2::CENTER_CENTER, f.to_string(), FontId::proportional(10.5), if sel { pl.accent } else { pl.text_dim });
                             resp
                         } else {
-                            let (r, resp) = ui.allocate_exact_size(Vec2::new(20.0, 18.0), Sense::click());
+                            let (r, resp) = ui.allocate_exact_size(Vec2::new(26.0, 24.0), Sense::click());
                             let pp = ui.painter_at(r);
-                            pp.rect_filled(r, 1.0, if sel { Color32::WHITE } else { Color32::from_gray(0x20) });
-                            pp.rect_stroke(r, 1.0, Stroke::new(1.0, Color32::from_gray(0xB0)), StrokeKind::Inside);
-                            pp.text(r.center(), Align2::CENTER_CENTER, f.to_string(), FontId::proportional(11.0), if sel { Color32::BLACK } else { Color32::WHITE });
+                            pp.rect_filled(r, 6.0, if sel { pl.accent } else if resp.hovered() { pl.surface2 } else { pl.surface });
+                            pp.text(r.center(), Align2::CENTER_CENTER, f.to_string(), FontId::proportional(12.0), if sel { pl.on_accent } else { pl.text });
                             resp
                         };
                         if r.clicked() {
@@ -1163,7 +1176,7 @@ impl App {
                 });
                 ui.horizontal(|ui| {
                     let (r, resp) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::click());
-                    theme::triangle(
+                    theme::chevron(
                         ui.painter(),
                         r.center(),
                         9.0,
@@ -1172,7 +1185,7 @@ impl App {
                         } else {
                             Dir::Right
                         },
-                        theme::TEXT,
+                        theme::pal().text,
                     );
                     if resp.clicked() {
                         self.progress_details = !self.progress_details;
@@ -1189,8 +1202,10 @@ impl App {
                         ui.selectable_value(&mut self.progress_tab, 1, "Log");
                     });
                     egui::Frame::new()
-                        .fill(Color32::WHITE)
-                        .stroke(Stroke::new(1.0, theme::SHADOW))
+                        .fill(theme::pal().canvas)
+                        .corner_radius(8.0)
+                        .inner_margin(egui::Margin::same(4))
+                        .stroke(Stroke::new(1.0, theme::pal().border))
                         .show(ui, |ui| {
                             ui.set_min_height(110.0);
                             ui.set_width(210.0);

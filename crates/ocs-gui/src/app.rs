@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 
-use eframe::egui::{self, Color32, ColorImage, Rect, TextureHandle, TextureOptions, Vec2};
+use eframe::egui::{self, ColorImage, Rect, TextureHandle, TextureOptions, Vec2};
 
 use ocs_core::output::{self, Format};
 use ocs_core::process::{self, DustMode, ProcessSettings};
@@ -225,13 +225,13 @@ pub struct App {
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        theme::apply(&cc.egui_ctx);
         let (tx_cmd, rx_cmd) = channel();
         let (tx_ev, rx_ev) = channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let ctx = cc.egui_ctx.clone();
         worker::spawn(rx_cmd, tx_ev, cancel.clone(), move || ctx.request_repaint());
         let mut st = settings::load();
+        theme::apply(&cc.egui_ctx, st.prefs.dark_theme);
         if st.expanded.len() < crate::palettes::PALETTES.len() {
             st.expanded.resize(crate::palettes::PALETTES.len(), false);
         }
@@ -1227,6 +1227,7 @@ impl App {
             "filesaving" => self.dlg.file_saving = true,
             "batchdlg" => self.dlg.batch = true,
             "about" => self.dlg.about = true,
+            "theme" => self.st.prefs.dark_theme = arg != "light",
             "quit" => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             other => log::warn!("unknown script step {other}"),
         }
@@ -1303,6 +1304,8 @@ impl App {
                 }
             });
             ui.menu_button("View", |ui| {
+                ui.checkbox(&mut self.st.prefs.dark_theme, "Dark Theme");
+                ui.separator();
                 ui.checkbox(&mut self.show_grid, "Show Grid");
                 ui.separator();
                 ui.checkbox(&mut self.palette_open, "Tool Palette 1");
@@ -1661,17 +1664,11 @@ impl App {
 }
 
 fn sep(ui: &mut egui::Ui) {
-    ui.add_space(2.0);
-    let (r, _) = ui.allocate_exact_size(Vec2::new(2.0, 26.0), egui::Sense::hover());
+    let (r, _) = ui.allocate_exact_size(Vec2::new(9.0, 20.0), egui::Sense::hover());
     ui.painter().line_segment(
         [r.center_top(), r.center_bottom()],
-        egui::Stroke::new(1.0, theme::SHADOW),
+        egui::Stroke::new(1.0, theme::pal().border),
     );
-    ui.painter().line_segment(
-        [r.center_top() + Vec2::X, r.center_bottom() + Vec2::X],
-        egui::Stroke::new(1.0, theme::HILIGHT),
-    );
-    ui.add_space(2.0);
 }
 
 pub fn ext_of(f: Format) -> &'static str {
@@ -1745,6 +1742,10 @@ impl eframe::App for App {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.st.prefs.dark_theme != theme::is_dark() {
+            theme::apply(ctx, self.st.prefs.dark_theme);
+            self.proc_dirty = true;
+        }
         self.handle_events(ctx);
         self.autosave(ctx, false);
         if !self.script.is_empty() {
@@ -1774,26 +1775,26 @@ impl eframe::App for App {
         egui::TopBottomPanel::top("menu")
             .frame(
                 egui::Frame::new()
-                    .fill(Color32::WHITE)
-                    .inner_margin(egui::Margin::symmetric(4, 1)),
+                    .fill(theme::pal().panel)
+                    .inner_margin(egui::Margin::symmetric(8, 3)),
             )
             .show(ctx, |ui| self.menu_bar(ui));
         egui::TopBottomPanel::top("toolbar")
             .frame(
                 egui::Frame::new()
-                    .fill(Color32::WHITE)
-                    .inner_margin(egui::Margin::symmetric(4, 2)),
+                    .fill(theme::pal().panel)
+                    .inner_margin(egui::Margin::symmetric(8, 4)),
             )
             .show(ctx, |ui| self.toolbar(ui));
         egui::TopBottomPanel::bottom("status")
             .frame(
                 egui::Frame::new()
-                    .fill(theme::FACE)
-                    .inner_margin(egui::Margin::symmetric(4, 1)),
+                    .fill(theme::pal().panel)
+                    .inner_margin(egui::Margin::symmetric(8, 3)),
             )
             .show(ctx, |ui| self.status_bar(ui));
         let area = egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(theme::DESKTOP))
+            .frame(egui::Frame::new().fill(theme::pal().bg))
             .show(ctx, |_ui| {})
             .response
             .rect;

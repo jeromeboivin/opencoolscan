@@ -274,6 +274,8 @@ impl Default for GridPrefs {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Prefs {
+    /// Dark interface (View → Dark Theme).
+    pub dark_theme: bool,
     pub preview_gamma: f32,
     pub use_cms: bool,
     pub temp_dir: PathBuf,
@@ -290,6 +292,7 @@ pub struct Prefs {
 impl Default for Prefs {
     fn default() -> Self {
         Prefs {
+            dark_theme: true,
             preview_gamma: 2.2,
             use_cms: true,
             temp_dir: std::env::temp_dir().join("opencoolscan"),
