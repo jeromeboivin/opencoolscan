@@ -1,0 +1,16 @@
+[workspace]
+resolver = "2"
+members = ["crates/ocs-core", "crates/ocs-cli", "crates/ocs-gui"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-or-later"
+repository = "https://github.com/jeromeboivin/opencoolscan"
+
+[profile.release]
+opt-level = 3
+debug = 1
+
+[profile.dev.package."*"]
+opt-level = 2

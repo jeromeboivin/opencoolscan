@@ -1,0 +1,25 @@
+# Build output
+/target/
+
+# Nikon software, drivers and manuals (proprietary, not redistributable)
+/NikonScan403/
+/NikonScanDriversXP/
+/NikonScanRefManual/
+
+/re/bins/
+/re/decomp/
+/re/extract/
+/re/venv/
+__pycache__/
+
+# Local scans and personal sample images
+/hwtest/
+/samples/
+*.tif
+*.tiff
+*.npy
+
+# Editors
+.vscode/
+.idea/
+*.swp

@@ -1,0 +1,17 @@
+[package]
+name = "ocs-cli"
+description = "OpenCoolScan command line"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+env_logger = "0.11.12"
+ocs-core = { version = "0.1.0", path = "../ocs-core" }
+
+[[bin]]
+name = "ocs"
+path = "src/main.rs"
