@@ -42,10 +42,23 @@ also needs the usual X11/Wayland development libraries.
 ```bash
 git clone https://github.com/jeromeboivin/opencoolscan
 cd opencoolscan
-cargo build --release
+make
 ```
 
-This builds `target/release/opencoolscan` (the GUI) and `target/release/ocs` (the command line).
+This builds the release binaries `target/release/opencoolscan` (the GUI) and
+`target/release/ocs` (the command line).
+
+### Installing
+
+```bash
+make install
+```
+
+As a normal user this installs into `~/.local` (binaries in `~/.local/bin`); with
+`sudo make install`, into `/usr/local`. Either way OpenCoolScan gets a desktop entry and
+its icon (all the standard sizes), so it appears in the application menu of GNOME, KDE and
+other freedesktop desktops. `PREFIX=…` and `DESTDIR=…` work as usual, and
+`make uninstall` (with the same `PREFIX`) removes it.
 
 ### USB access without root
 
@@ -69,6 +82,7 @@ target/release/opencoolscan
 The interface follows **Nikon Scan 4**: a scan window with its control area, a tool palette
 (Layout Tools, Information, Crop, Curves, Color Balance, Unsharp Mask, LCH Editor,
 Digital ICE4 Advanced, Analog Gain, Scanner Extras), the Preferences dialog and image
+windows, in a modern dark or light theme (View → Dark Theme). See
 
 1. Insert the film holder. The scan window opens with the scanner's name in its title bar.
 2. Choose the film type (Positive, Neg (Color), Neg (Mono)) and the colour model.

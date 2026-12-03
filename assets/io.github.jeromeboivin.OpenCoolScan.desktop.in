@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=OpenCoolScan
+GenericName=Film Scanner
+Comment=Scan film with Nikon Coolscan scanners
+Exec=@BINDIR@/opencoolscan
+Icon=io.github.jeromeboivin.OpenCoolScan
+Terminal=false
+Categories=Graphics;Scanning;Photography;
+Keywords=scanner;film;negative;slide;Nikon;Coolscan;LS-40;
+StartupNotify=true
+StartupWMClass=io.github.jeromeboivin.OpenCoolScan
