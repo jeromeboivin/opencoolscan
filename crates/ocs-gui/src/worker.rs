@@ -6,7 +6,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
 
-use ocs_core::output::{self, Format};
+use ocs_core::develop::Develop;
+use ocs_core::document::{Descriptive, Document};
+use ocs_core::library;
+use ocs_core::output::Format;
 use ocs_core::process::{self, ProcessSettings, RawScan};
 use ocs_core::protocol::{Capabilities, Model};
 use ocs_core::scanner::{Progress, ScanParams, Scanner};
@@ -54,38 +57,25 @@ pub struct ScanJob {
     /// HDR: EV step of the exposure bracket (0 = a single exposure).
     pub hdr_ev: f32,
     pub settings: ProcessSettings,
-    /// Where to save each frame (same order as `frames`); `None` = keep in memory only
-    /// (the image opens in an image window, like Nikon Scan without "Save to disk").
-    pub save: Option<SaveSpec>,
+    /// The edit new scans start from (stored in their sidecars).
+    pub develop: Develop,
+    /// Descriptive metadata of the new scans (film stock, roll).
+    pub meta: Descriptive,
+    /// Where to save each frame (same order as `frames`).
+    pub save: SaveSpec,
     /// Stop at the first frame that fails (batch scans).
     pub stop_on_errors: bool,
-    /// Folder of the session raw cache.
-    pub raw_dir: PathBuf,
 }
 
-/// Every raw scan is also written to the session raw cache, unless it is saved next to
-/// the output file.
-pub fn raw_cache_name(save_path: Option<&std::path::Path>, frame: u32) -> String {
-    match save_path
-        .and_then(|p| p.file_stem())
-        .and_then(|s| s.to_str())
-    {
-        Some(stem) => format!("{stem}-raw.tif"),
-        None => {
-            let t = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            format!("scan-{t}-frame{frame}-raw.tif")
-        }
-    }
-}
-
+/// Every scan is saved at once: its raw DNGs and sidecar in `raw_dir`, its export at
+/// `paths[k]` (the export's file stem names the document).
 pub struct SaveSpec {
     pub paths: Vec<PathBuf>,
+    pub raw_dir: PathBuf,
     pub format: Format,
     pub jpeg_quality: u8,
-    pub save_raw: bool,
+    /// Files of an earlier scan with the same name go to the Trash first.
+    pub replace: bool,
 }
 
 pub enum Event {
@@ -116,12 +106,15 @@ pub enum Event {
     },
     Scanned {
         frame: u32,
+        /// The export written at scan time.
         path: Option<PathBuf>,
         image: Box<RawImage>,
         /// The unprocessed scan (RGB + IR; every exposure of an HDR scan), kept to
         /// re-process without rescanning.
         raw: Box<RawScan>,
-        raw_path: Option<PathBuf>,
+        /// The document's sidecar, and the document.
+        sidecar: Option<PathBuf>,
+        doc: Option<Box<Document>>,
         warnings: Vec<String>,
     },
     /// One line for the progress window's log.
@@ -410,57 +403,63 @@ fn run(s: &mut Scanner, cmd: Cmd, send: &dyn Fn(Event), cancel: &AtomicBool) -> 
                     if let Some(h) = &rep.hdr {
                         log_hdr_ratios(send, h, &raw.ev);
                     }
-                    let mut path = None;
-                    let mut raw_path = None;
-                    if let Some(save) = &job.save {
-                        let p = save
-                            .paths
-                            .get(k)
-                            .cloned()
-                            .unwrap_or_else(|| PathBuf::from(format!("scan-{frame:02}.tif")));
-                        if let Some(dir) = p.parent() {
-                            std::fs::create_dir_all(dir)?;
-                        }
-                        if save.save_raw {
-                            let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("scan");
-                            let rp = p.with_file_name(format!("{stem}-raw.tif"));
-                            output::save_scan(&raw, &rp)?;
-                            raw_path = Some(rp);
-                        }
-                        output::save(&img, &p, save.format, save.jpeg_quality)?;
-                        send(Event::Log(format!(
-                            "The image was saved as \"{}\".",
-                            p.display()
-                        )));
-                        path = Some(p);
-                    } else {
-                        send(Event::Log("The image was not saved to a file.".into()));
-                    }
-                    // always keep the unprocessed scan, to re-process it without rescanning
-                    if raw_path.is_none() {
-                        let rp = job.raw_dir.join(raw_cache_name(path.as_deref(), *frame));
-                        let saved = std::fs::create_dir_all(&job.raw_dir)
-                            .map_err(anyhow::Error::from)
-                            .and_then(|_| Ok(output::save_scan(&raw, &rp)?));
-                        match saved {
-                            Ok(_) => {
-                                send(Event::Log(format!(
-                                    "Raw scan kept as \"{}\".",
-                                    rp.display()
-                                )));
-                                raw_path = Some(rp);
-                            }
-                            Err(e) => {
-                                send(Event::Log(format!("Could not keep the raw scan: {e:#}")))
-                            }
+                    let save = &job.save;
+                    let p = save
+                        .paths
+                        .get(k)
+                        .cloned()
+                        .unwrap_or_else(|| PathBuf::from(format!("scan-{frame:02}.tif")));
+                    let stem = p
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| format!("scan-{frame:02}"));
+                    let out_dir = p.parent().map(|d| d.to_path_buf()).unwrap_or_default();
+                    if save.replace {
+                        let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("tif");
+                        match library::trash_frame(&out_dir, &save.raw_dir, &stem, &raw.ev, ext) {
+                            Ok(f) if !f.is_empty() => send(Event::Log(format!(
+                                "The earlier scan \"{stem}\" was moved to the Trash ({} files).",
+                                f.len()
+                            ))),
+                            Ok(_) => {}
+                            Err(e) => send(Event::Log(format!(
+                                "Could not move the earlier scan \"{stem}\" to the Trash: {e}"
+                            ))),
                         }
                     }
+                    let info = library::scan_info_of(s, params, &raw, job.passes);
+                    let (sidecar, mut doc) = library::save_scan(
+                        &save.raw_dir,
+                        &stem,
+                        &raw,
+                        &info,
+                        &job.develop,
+                        &job.meta,
+                        Some(&img),
+                    )?;
+                    library::export(
+                        &mut doc,
+                        &sidecar,
+                        "",
+                        &img,
+                        &p,
+                        save.format,
+                        save.jpeg_quality,
+                        job.settings.keep_ir,
+                    )?;
+                    doc.save(&sidecar)?;
+                    send(Event::Log(format!(
+                        "The image was saved as \"{}\", its raw scan as \"{}\".",
+                        p.display(),
+                        sidecar.display()
+                    )));
                     send(Event::Scanned {
                         frame: *frame,
-                        path,
+                        path: Some(p),
                         image: Box::new(img),
                         raw: Box::new(raw),
-                        raw_path,
+                        sidecar: Some(sidecar),
+                        doc: Some(Box::new(doc)),
                         warnings: rep.warnings,
                     });
                     Ok(())

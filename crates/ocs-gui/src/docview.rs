@@ -10,105 +10,31 @@ use std::collections::BTreeMap;
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
 
-use ocs_core::process::{self, DustMode, ProcessSettings, RawScan};
+use ocs_core::process::{self, ProcessSettings, RawScan};
 use ocs_core::RawImage;
 
-use crate::settings::{film_type, FilmKind, GuiSettings, ToolEnables};
+use crate::settings::GuiSettings;
 
+pub use ocs_core::develop::effective;
 /// Everything the tool palette and the film menus edit for one window.
-#[derive(Debug, Clone, PartialEq)]
-pub struct EditState {
-    pub proc: ProcessSettings,
-    pub enables: ToolEnables,
-    pub film_kind: FilmKind,
-    pub grayscale: bool,
-    pub hw_negative: bool,
-}
+pub use ocs_core::develop::Develop as EditState;
 
-impl EditState {
-    pub fn of(st: &GuiSettings) -> EditState {
-        EditState {
-            proc: st.proc.clone(),
-            enables: st.enables,
-            film_kind: st.film_kind,
-            grayscale: st.grayscale,
-            hw_negative: st.hw_negative,
-        }
-    }
-
-    pub fn store(&self, st: &mut GuiSettings) {
-        st.proc = self.proc.clone();
-        st.enables = self.enables;
-        st.film_kind = self.film_kind;
-        st.grayscale = self.grayscale;
-        st.hw_negative = self.hw_negative;
+/// The edit state of the scan window's settings.
+pub fn edit_of(st: &GuiSettings) -> EditState {
+    EditState {
+        proc: st.proc.clone(),
+        enables: st.enables,
+        film_kind: st.film_kind,
+        grayscale: st.grayscale,
     }
 }
 
-/// Processing settings for an edit state, with the palettes' on/off switches applied.
-/// `natural` = film rendering only (the "Natural" preview tab).
-pub fn effective(e: &EditState, natural: bool) -> ProcessSettings {
-    let base = &e.proc;
-    let mut s = if natural {
-        ProcessSettings {
-            film: base.film,
-            auto_levels: base.auto_levels,
-            negative_clip: base.negative_clip,
-            negative_white_clip: base.negative_white_clip,
-            film_base: base.film_base,
-            ..Default::default()
-        }
-    } else {
-        base.clone()
-    };
-    s.film = film_type(e.film_kind, e.grayscale);
-    s.hw_inverted = e.hw_negative;
-    let en = e.enables;
-    s.dust = if en.ice {
-        if base.dust == DustMode::Off {
-            DustMode::Normal
-        } else {
-            base.dust
-        }
-    } else {
-        DustMode::Off
-    };
-    if !natural {
-        if !en.post_processing {
-            s.restore_colors = 0.0;
-            s.grain = 0.0;
-        }
-        if !en.dee {
-            s.shadows = 0.0;
-            s.highlights = 0.0;
-        }
-        if !en.curves {
-            s.curve = Default::default();
-            s.channel_curves = Default::default();
-        }
-        if !en.color_balance {
-            s.brightness = 0.0;
-            s.contrast = 0.0;
-            s.color_balance = [0.0; 3];
-        }
-        if !en.usm {
-            s.sharpen = 0.0;
-        }
-        if !en.lch {
-            s.lch = Default::default();
-        }
-        if !en.local {
-            s.local.clear();
-            s.hdr_fusion = 0.0;
-        }
-    } else {
-        s.local.clear();
-    }
-    if natural {
-        s.rotate = base.rotate;
-        s.flip = base.flip;
-    }
-    s
+/// Put an edit state into the scan window's settings.
+pub fn store_edit(e: &EditState, st: &mut GuiSettings) {
+    st.proc = e.proc.clone();
+    st.enables = e.enables;
+    st.film_kind = e.film_kind;
+    st.grayscale = e.grayscale;
 }
 
 /// A rendering request for an image window.
@@ -265,7 +191,7 @@ mod tests {
         st.proc.sharpen = 1.0;
         st.proc.unscratch = 0.4;
         st.enables.usm = false;
-        let e = EditState::of(&st);
+        let e = edit_of(&st);
         let s = effective(&e, false);
         assert_eq!(s.sharpen, 0.0, "unsharp mask switched off");
         assert_eq!(s.unscratch, 0.4, "scratch removal kept");
@@ -273,8 +199,8 @@ mod tests {
         assert_eq!(n.unscratch, 0.0, "natural = film rendering only");
         // round trip through the settings
         let mut st2 = GuiSettings::default();
-        e.store(&mut st2);
-        assert_eq!(EditState::of(&st2), e);
+        store_edit(&e, &mut st2);
+        assert_eq!(edit_of(&st2), e);
     }
 
     #[test]

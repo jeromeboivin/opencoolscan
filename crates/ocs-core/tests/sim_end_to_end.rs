@@ -310,7 +310,7 @@ fn sideways_slot_shift_is_corrected() {
 
 #[test]
 fn hdr_bracket_merges_fuses_and_round_trips() {
-    use ocs_core::output;
+    use ocs_core::library;
     use ocs_core::process::{RawScan, Stroke};
     let mut sc = open(SimConfig {
         film: FilmKind::Slide,
@@ -369,16 +369,26 @@ fn hdr_bracket_merges_fuses_and_round_trips() {
         "{dark} {plain} {light}"
     );
 
-    // the three originals are kept and found again from any of the files
+    // the three originals are kept (one DNG each) and found again from any of them
     let dir = std::env::temp_dir().join(format!("ocs-hdr-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let files = output::save_scan(&scan, &dir.join("x-raw.tif")).unwrap();
-    assert_eq!(files.len(), 3);
-    let back: RawScan = output::load_scan(&files[2]).unwrap();
+    let info = library::scan_info_of(&sc, &ScanParams::default(), &scan, 1);
+    let (sidecar, doc) = library::save_scan(
+        &dir,
+        "x",
+        &scan,
+        &info,
+        &Default::default(),
+        &Default::default(),
+        Some(&out),
+    )
+    .unwrap();
+    assert_eq!(doc.exposures.len(), 3);
+    let back: RawScan = library::open_document(&dir.join(&doc.exposures[2].file))
+        .unwrap()
+        .scan;
     assert_eq!(back.ev, scan.ev);
     assert_eq!(back.exposures[1].data, scan.exposures[1].data);
-    let single = output::load_scan(&files[1]).unwrap();
-    assert!(single.is_hdr());
+    assert!(library::open_document(&sidecar).unwrap().scan.is_hdr());
     std::fs::remove_dir_all(&dir).ok();
 }
 

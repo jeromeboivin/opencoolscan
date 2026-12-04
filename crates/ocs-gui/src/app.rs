@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use eframe::egui::{self, ColorImage, Rect, TextureHandle, TextureOptions, Vec2};
 
+use ocs_core::document::Document;
 use ocs_core::output::{self, Format};
 use ocs_core::process::{self, DustMode, ProcessSettings, RawScan, Stroke};
 use ocs_core::protocol::{Capabilities, Model};
@@ -192,7 +193,14 @@ pub struct Doc {
     /// The unprocessed full-resolution scan (every exposure of an HDR scan), kept to
     /// re-process without rescanning.
     pub raw: Option<Arc<RawScan>>,
-    pub raw_path: Option<PathBuf>,
+    /// The document's XMP sidecar (raw scans saved as DNG; see `App::documents`).
+    pub sidecar: Option<PathBuf>,
+    /// Version shown: `""` = main version, else a virtual copy's name.
+    pub copy: String,
+    /// When the sidecar should be written (edits not saved yet).
+    pub save_due: Option<std::time::Instant>,
+    /// Crop & straighten tool open: the picture is shown uncropped.
+    pub crop_tool: bool,
     /// Settings of this image (None = no raw scan: not editable).
     pub edit: Option<docview::EditState>,
     /// Settings generation, the one rendered at full resolution, the one on screen.
@@ -205,9 +213,13 @@ pub struct Doc {
     pub scroll: Vec2,
     /// Dodge & burn overlay and what it was drawn for (strokes, rotation, flip).
     pub mask_tex: Option<TextureHandle>,
-    pub mask_for: Option<(Vec<Stroke>, u8, bool)>,
+    pub mask_for: Option<MaskKey>,
     pub cmp: Compare,
 }
+
+/// What a dodge & burn overlay was drawn for: strokes, rotation, flip, straightening,
+/// crop.
+pub type MaskKey = (Vec<Stroke>, u8, bool, f32, Option<[f32; 4]>);
 
 /// Window the tool palette edits.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -235,6 +247,16 @@ pub struct Dialogs {
     pub delete_settings: bool,
     pub about: bool,
     pub message: Option<String>,
+    /// Stems of the new scans whose files already exist (asked before scanning).
+    pub clash: Option<Vec<String>>,
+    /// An export whose raw document was found: (export, sidecar, version).
+    pub open_link: Option<(PathBuf, PathBuf, String)>,
+    /// Name asked for a new virtual copy or snapshot of a window.
+    pub name_prompt: Option<(crate::documents::NameFor, u64, String)>,
+    /// File Info of a window being edited (draft).
+    pub file_info: Option<(u64, crate::documents::InfoDraft)>,
+    /// Delete Scan asked for a window.
+    pub delete_scan: Option<u64>,
 }
 
 pub struct App {
@@ -326,6 +348,12 @@ pub struct App {
     render_rx: Receiver<docview::Done>,
     /// Edit state and settings of the scan in progress (given to its image windows).
     pending_scan: Option<(EditState, ProcessSettings)>,
+    /// Documents of the open image windows, by sidecar (several windows can show
+    /// versions of the same document).
+    pub documents: BTreeMap<PathBuf, Document>,
+    /// Crop marquee being dragged in an image window (grip, start rectangle, start
+    /// point; display coordinates 0..1).
+    pub doc_crop_drag: Option<(crate::crop::Grip, Rect, egui::Pos2)>,
 
     pub strip: Option<Strip>,
     /// Position adjustment of each frame (mm along the film), on top of `st.offset_mm`.
@@ -344,6 +372,8 @@ pub struct App {
     last_poll: std::time::Instant,
     /// Scripted actions for headless testing (OCS_GUI_SCRIPT="preview,palette=curves,...").
     script: VecDeque<String>,
+    /// Script paused until then (`wait=SECONDS`).
+    script_wait: Option<std::time::Instant>,
 }
 
 impl App {
@@ -431,6 +461,8 @@ impl App {
             render_tx,
             render_rx,
             pending_scan: None,
+            documents: BTreeMap::new(),
+            doc_crop_drag: None,
             strip: None,
             frame_offsets: BTreeMap::new(),
             real_previews: BTreeSet::new(),
@@ -440,6 +472,7 @@ impl App {
             saved_json,
             last_save_check: std::time::Instant::now(),
             last_poll: std::time::Instant::now(),
+            script_wait: None,
             script: std::env::var("OCS_GUI_SCRIPT")
                 .map(|v| {
                     v.split(',')
@@ -522,7 +555,7 @@ impl App {
 
     /// What the tool palette currently edits.
     pub fn current_edit(&self) -> EditState {
-        EditState::of(&self.st)
+        docview::edit_of(&self.st)
     }
 
     /// The scan window's edit state.
@@ -565,7 +598,7 @@ impl App {
                 .and_then(|d| d.edit.clone())
                 .unwrap_or(cur),
         };
-        next.store(&mut self.st);
+        docview::store_edit(&next, &mut self.st);
         self.target = t;
         self.proc_dirty = true;
     }
@@ -574,7 +607,7 @@ impl App {
     pub fn settings_for_save(&self) -> GuiSettings {
         let mut st = self.st.clone();
         if let (Target::Doc(_), Some(b)) = (&self.target, &self.scan_backup) {
-            b.store(&mut st);
+            docview::store_edit(b, &mut st);
         }
         st
     }
@@ -777,7 +810,9 @@ impl App {
 
     fn wants_ir(&self, ctx: Context) -> bool {
         let ice = self.ice_on() && (ctx != Context::Preview || self.st.prefs.preview.digital_ice);
-        ice || (ctx != Context::Preview && (self.st.proc.keep_ir || self.st.save_raw))
+        // final scans keep the infrared channel in their raw DNGs (dust removal stays
+        // possible later)
+        ice || ctx != Context::Preview
     }
 
     pub fn scan_params(&self, frame: u32, ctx: Context) -> ScanParams {
@@ -822,7 +857,7 @@ impl App {
                 8
             },
             infrared: self.wants_ir(ctx),
-            hw_negative: self.st.hw_negative,
+            hw_negative: false,
             hw_samples: if multi { self.st.hw_samples } else { 1 },
             exposure,
             auto_exposure: if ae_on { self.st.ae } else { AutoExposure::Off },
@@ -1002,7 +1037,7 @@ impl App {
             return;
         }
         let params = self.scan_params(1, Context::Preview);
-        let negative = self.film().is_negative() && !self.st.hw_negative;
+        let negative = self.film().is_negative();
         self.progress_open = true;
         self.send("Detecting frames", Cmd::Detect { params, negative });
     }
@@ -1031,6 +1066,13 @@ impl App {
     }
 
     pub fn start_scan(&mut self) {
+        self.start_scan_with(None);
+    }
+
+    /// Start the scan; `choice` answers the question asked when a file of the new
+    /// scans already exists (asked once, before scanning).
+    pub fn start_scan_with(&mut self, choice: Option<crate::documents::ClashChoice>) {
+        use crate::documents::ClashChoice;
         if !self.scanner_action() {
             return;
         }
@@ -1041,11 +1083,36 @@ impl App {
         } else {
             Context::Single
         };
-        let mut settings = self.effective_proc(false);
-        settings.local.clear(); // brush strokes belong to an image, not to new scans
-        let mut edit = self.scan_edit();
-        edit.proc.local.clear();
-        self.pending_scan = Some((edit, settings.clone()));
+        // brush strokes, crop and straightening belong to an image, not to new scans
+        let edit = self.scan_edit().for_new_scan();
+        let settings = docview::effective(&edit, false);
+        // every scan is saved: export, raw DNGs and sidecar
+        let ext = ext_of(self.st.format);
+        let out = self.st.out_dir.clone();
+        let raw_dir = ocs_core::library::raw_dir(&out, &self.st.prefs.raw_folder);
+        let evs = ocs_core::library::bracket_evs(Some(self.st.hdr_ev));
+        let mut stems: Vec<String> = (0..frames.len() as u32)
+            .map(|k| {
+                let name = self.st.naming.name(self.st.naming.next_index + k, ext);
+                std::path::Path::new(&name)
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or(name)
+            })
+            .collect();
+        let clashing: Vec<String> = stems
+            .iter()
+            .filter(|s| ocs_core::library::clashes(&out, &raw_dir, s, &evs, ext))
+            .cloned()
+            .collect();
+        if !clashing.is_empty() && choice.is_none() {
+            self.dlg.clash = Some(clashing);
+            return;
+        }
+        if choice == Some(ClashChoice::KeepBoth) {
+            stems = ocs_core::library::free_stems(&out, &raw_dir, &stems, &evs, ext);
+        }
+        self.pending_scan = Some((edit.clone(), settings.clone()));
         let jobs: Vec<(u32, ScanParams)> = frames
             .iter()
             .enumerate()
@@ -1058,30 +1125,22 @@ impl App {
                 (f, p)
             })
             .collect();
-        let save_to_disk = if batch {
-            self.st.prefs.batch.save_to_disk
-        } else {
-            self.st.prefs.single.save_to_disk
+        let save = SaveSpec {
+            paths: stems
+                .iter()
+                .map(|s| out.join(format!("{s}.{ext}")))
+                .collect(),
+            raw_dir,
+            format: self.st.format,
+            jpeg_quality: self.st.prefs.jpeg_quality,
+            replace: choice == Some(ClashChoice::Replace),
         };
-        let save = save_to_disk.then(|| {
-            let ext = ext_of(self.st.format);
-            let paths = (0..frames.len() as u32)
-                .map(|k| {
-                    self.st
-                        .out_dir
-                        .join(self.st.naming.name(self.st.naming.next_index + k, ext))
-                })
-                .collect();
-            SaveSpec {
-                paths,
-                format: self.st.format,
-                jpeg_quality: self.st.prefs.jpeg_quality,
-                save_raw: self.st.save_raw,
-            }
-        });
-        if save.is_some() {
-            self.st.naming.next_index += frames.len() as u32;
-        }
+        self.st.naming.next_index += frames.len() as u32;
+        let meta = ocs_core::document::Descriptive {
+            film_stock: self.st.film_stock.clone(),
+            roll: self.st.roll.clone(),
+            ..Default::default()
+        };
         self.progress_open = true;
         let task = if batch {
             "Batch scan"
@@ -1095,9 +1154,10 @@ impl App {
                 passes: self.st.passes,
                 hdr_ev: self.st.hdr_ev,
                 settings,
+                develop: edit,
+                meta,
                 save,
                 stop_on_errors: !batch || self.st.prefs.batch.stop_on_errors,
-                raw_dir: settings::raw_cache_dir(),
             })),
         );
         self.queue = frames.iter().map(|f| format!("Item {f} Scan")).collect();
@@ -1143,7 +1203,10 @@ impl App {
             zoom: 0.0,
             maximized: false,
             raw: None,
-            raw_path: None,
+            sidecar: None,
+            copy: String::new(),
+            save_due: None,
+            crop_tool: false,
             edit: None,
             gen: 0,
             full_gen: 0,
@@ -1155,46 +1218,6 @@ impl App {
             mask_for: None,
             cmp: Compare::default(),
         });
-    }
-
-    /// Open a raw scan (an unprocessed RGB+IR TIFF kept by OpenCoolScan, or saved with
-    /// "Also save the raw scan") to process it with the current settings.
-    pub fn open_raw(&mut self, path: PathBuf) {
-        // the other exposures of an HDR scan are found beside the file
-        match output::load_scan(&path) {
-            Ok(raw) => {
-                let title = path
-                    .file_name()
-                    .map(|s| s.to_string_lossy().to_string())
-                    .unwrap_or_default();
-                if raw.is_hdr() {
-                    self.log.push(format!(
-                        "{title}: HDR scan, exposures {} EV",
-                        raw.ev
-                            .iter()
-                            .map(|e| format!("{e:+.1}"))
-                            .collect::<Vec<_>>()
-                            .join(" / ")
-                    ));
-                }
-                let mut edit = self.scan_edit();
-                edit.proc.local.clear();
-                let settings = docview::effective(&edit, false);
-                // shown at once at low resolution; the renderer replaces it
-                let f = raw.width().max(raw.height()).div_ceil(1400).max(1);
-                let (quick, _) = process::process_scan(&raw.downsample(f), &settings);
-                self.add_doc(title, quick, None);
-                if let Some(d) = self.docs.last_mut() {
-                    d.raw = Some(Arc::new(raw));
-                    d.raw_path = Some(path);
-                    d.edit = Some(edit);
-                    d.sent = None; // render at full resolution now
-                    d.changed_at =
-                        Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
-                }
-            }
-            Err(e) => self.dlg.message = Some(format!("Error opening {}: {e}", path.display())),
-        }
     }
 
     /// The processed image of a window, at full resolution with its current settings
@@ -1387,7 +1410,8 @@ impl App {
                     path,
                     image,
                     raw,
-                    raw_path,
+                    sidecar,
+                    doc,
                     warnings,
                 } => {
                     for w in warnings {
@@ -1411,12 +1435,31 @@ impl App {
                         .pending_scan
                         .clone()
                         .unwrap_or_else(|| (self.scan_edit(), self.effective_proc(false)));
+                    // a window still showing a scan this one replaced: it no longer
+                    // belongs to that document (its raw went to the Trash)
+                    if let Some(p) = &sidecar {
+                        for d in self.docs.iter_mut() {
+                            if d.sidecar.as_ref() == Some(p) {
+                                d.sidecar = None;
+                                d.title.push_str("  (replaced)");
+                            }
+                        }
+                    }
                     self.add_doc(title, *image, path);
                     if let Some(d) = self.docs.last_mut() {
                         d.raw = Some(Arc::new(*raw));
-                        d.raw_path = raw_path;
+                        if let (Some(p), Some(doc)) = (&sidecar, doc) {
+                            self.documents.insert(p.clone(), *doc);
+                        }
+                        d.sidecar = sidecar;
                         d.edit = Some(edit);
                         d.sent = Some(settings);
+                    }
+                    if let Some(d) = self.docs.last() {
+                        if let (Some(p), Some(e)) = (d.sidecar.clone(), d.edit.clone()) {
+                            let t = self.doc_title(&p, "", &e);
+                            self.docs.last_mut().unwrap().title = t;
+                        }
                     }
                     if close {
                         self.scan_window_open = false;
@@ -1600,6 +1643,13 @@ impl App {
 
     /// Run the next scripted action when the scanner thread is idle.
     fn run_script(&mut self, ctx: &egui::Context) {
+        if let Some(t) = self.script_wait {
+            if std::time::Instant::now() < t {
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                return;
+            }
+            self.script_wait = None;
+        }
         if self.busy || self.device.is_none() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
             return;
@@ -1689,10 +1739,8 @@ impl App {
                 self.progress_open = true;
                 self.progress_details = arg == "details";
             }
-            "nosave" => {
-                self.st.prefs.single.save_to_disk = false;
-                self.st.prefs.batch.save_to_disk = false;
-            }
+            // every scan is saved: "nosave" sends them to a scratch folder
+            "nosave" => self.st.out_dir = std::env::temp_dir().join("opencoolscan-nosave"),
             "outdir" => self.st.out_dir = PathBuf::from(arg),
             "dpi" => {
                 self.st.crop.resolution = arg.parse().unwrap_or(self.st.crop.resolution);
@@ -1753,7 +1801,7 @@ impl App {
                 }
                 self.proc_dirty = true;
             }
-            "openraw" => self.open_raw(PathBuf::from(arg)),
+            "openraw" | "open" => self.open_any(PathBuf::from(arg)),
             "aspect" => {
                 self.st.crop.aspect = match arg {
                     "3x2" => settings::Aspect::R3x2,
@@ -1812,6 +1860,44 @@ impl App {
                     self.proc_dirty = true;
                 }
             }
+            // documents (raw DNG + XMP sidecar)
+            "croptool" => {
+                if let Some(d) = self.docs.last_mut() {
+                    d.crop_tool = arg != "0";
+                }
+            }
+            // doccrop=l:t:r:b (fractions of the picture before rotation), empty = none
+            "doccrop" => {
+                let v: Vec<f32> = arg.split(':').filter_map(|x| x.parse().ok()).collect();
+                self.st.proc.crop = (v.len() == 4).then(|| [v[0], v[1], v[2], v[3]]);
+                self.proc_dirty = true;
+            }
+            "straighten" => {
+                self.st.proc.straighten = arg.parse().unwrap_or(0.0);
+                self.proc_dirty = true;
+            }
+            "export" => self.export_active(),
+            "vcopy" => {
+                if let Some(id) = self.docs.last().map(|d| d.id) {
+                    self.new_virtual_copy(id, arg);
+                }
+            }
+            "snapshot" => {
+                if let Some(id) = self.docs.last().map(|d| d.id) {
+                    self.new_snapshot(id, arg);
+                }
+            }
+            "wait" => {
+                self.script_wait = Some(
+                    std::time::Instant::now()
+                        + std::time::Duration::from_secs_f32(arg.parse().unwrap_or(1.0)),
+                );
+            }
+            "fileinfo" => {
+                if let Some(id) = self.docs.last().map(|d| d.id) {
+                    self.dlg.file_info = Some((id, Default::default()));
+                }
+            }
             "quit" => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             other => log::warn!("unknown script step {other}"),
         }
@@ -1841,29 +1927,7 @@ impl App {
                     .clicked()
                 {
                     ui.close_menu();
-                    if let Some(p) = rfd::FileDialog::new()
-                        .add_filter("Images", &["tif", "tiff", "png", "jpg", "jpeg"])
-                        .pick_file()
-                    {
-                        self.open_image(p);
-                    }
-                }
-                if ui
-                    .button("Open Raw Scan...")
-                    .on_hover_text(
-                        "Re-process an unprocessed scan (RGB + infrared TIFF) without rescanning",
-                    )
-                    .clicked()
-                {
-                    ui.close_menu();
-                    let dir = settings::raw_cache_dir();
-                    if let Some(p) = rfd::FileDialog::new()
-                        .set_directory(&dir)
-                        .add_filter("Raw scans (TIFF)", &["tif", "tiff"])
-                        .pick_file()
-                    {
-                        self.open_raw(p);
-                    }
+                    self.open_dialog();
                 }
                 let has_doc = self.docs.iter().any(|d| d.open);
                 if ui
@@ -1875,33 +1939,7 @@ impl App {
                     }
                     ui.close_menu();
                 }
-                let save_target = self
-                    .active_doc()
-                    .and_then(|d| d.path.clone().map(|p| (d.id, p)));
-                if ui
-                    .add_enabled(
-                        save_target.is_some(),
-                        egui::Button::new("Save").shortcut_text("Ctrl+S"),
-                    )
-                    .on_hover_text("Write the image again, with its current settings")
-                    .clicked()
-                {
-                    ui.close_menu();
-                    if let Some((id, p)) = save_target {
-                        let f = Format::from_path(
-                            &p,
-                            matches!(self.st.format, Format::Tiff16 | Format::Png16),
-                        );
-                        self.save_doc(id, p, f);
-                    }
-                }
-                if ui
-                    .add_enabled(has_doc, egui::Button::new("Save As..."))
-                    .clicked()
-                {
-                    ui.close_menu();
-                    self.save_doc_as();
-                }
+                self.file_menu_documents(ui, has_doc);
                 ui.separator();
                 if ui.button("File Saving Options...").clicked() {
                     self.dlg.file_saving = true;
@@ -1913,6 +1951,7 @@ impl App {
                 }
             });
             ui.menu_button("Edit", |ui| {
+                self.edit_menu_documents(ui);
                 if ui
                     .add(egui::Button::new("Preferences...").shortcut_text("Ctrl+K"))
                     .clicked()
@@ -2128,15 +2167,10 @@ impl App {
             ui.spacing_mut().item_spacing.x = 2.0;
             let has_doc = self.docs.iter().any(|d| d.open);
             if theme::tool_button(ui, Icon::Open, 28.0, false, true, "Open").clicked() {
-                if let Some(p) = rfd::FileDialog::new()
-                    .add_filter("Images", &["tif", "tiff", "png", "jpg", "jpeg"])
-                    .pick_file()
-                {
-                    self.open_image(p);
-                }
+                self.open_dialog();
             }
-            if theme::tool_button(ui, Icon::Save, 28.0, false, has_doc, "Save As").clicked() {
-                self.save_doc_as();
+            if theme::tool_button(ui, Icon::Save, 28.0, false, has_doc, "Export As").clicked() {
+                self.export_as_active();
             }
             sep(ui);
             theme::tool_button(ui, Icon::Copy, 28.0, false, false, "Copy");
@@ -2218,7 +2252,10 @@ impl App {
             let (Some(raw), Some(e)) = (&d.raw, &d.edit) else {
                 continue;
             };
-            let s = docview::effective(e, false);
+            let mut s = docview::effective(e, false);
+            if d.crop_tool {
+                s.crop = None; // the whole picture, to draw the crop on
+            }
             if d.sent.as_ref() == Some(&s) {
                 continue;
             }
@@ -2359,6 +2396,15 @@ impl App {
         let brush_on = self.brush_on && matches!(target, Target::Doc(_));
         let strokes = self.st.proc.local.clone();
         let (rot, flip) = (self.st.proc.rotate, self.st.proc.flip);
+        let (straighten, crop_cur) = (self.st.proc.straighten, self.st.proc.crop);
+        let aspect = (
+            self.st.crop.aspect,
+            self.st.crop.aspect_custom,
+            self.st.crop.portrait,
+        );
+        let mut crop_drag = self.doc_crop_drag;
+        let mut crop_set: Option<Option<[f32; 4]>> = None;
+        let mut straighten_set: Option<f32> = None;
         let mut paint: Option<(bool, [f32; 2])> = None; // (new stroke, point)
         let mut painting = self.painting;
         for (k, d) in self.docs.iter_mut().enumerate() {
@@ -2380,6 +2426,9 @@ impl App {
             }
             let tex = d.tex.clone().unwrap();
             let editing = target == Target::Doc(d.id);
+            if !editing {
+                d.crop_tool = false;
+            }
             let mut open = true;
             let title = format!(
                 "{}{}",
@@ -2519,6 +2568,41 @@ impl App {
                                 .on_hover_text("What the left (\"before\") side shows");
                         }
                     }
+                    if d.raw.is_some() && editing {
+                        if ui
+                            .selectable_label(d.crop_tool, "Crop")
+                            .on_hover_text(
+                                "Crop and straighten the picture (the raw scan is kept whole)",
+                            )
+                            .clicked()
+                        {
+                            d.crop_tool = !d.crop_tool;
+                        }
+                        if d.crop_tool {
+                            let mut a = straighten;
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut a)
+                                        .speed(0.05)
+                                        .range(-45.0..=45.0)
+                                        .max_decimals(2)
+                                        .suffix("\u{b0}"),
+                                )
+                                .on_hover_text("Straighten: turn the picture clockwise (degrees)")
+                                .changed()
+                            {
+                                straighten_set = Some(a);
+                            }
+                            if ui
+                                .button("Reset")
+                                .on_hover_text("No crop, no straightening")
+                                .clicked()
+                            {
+                                straighten_set = Some(0.0);
+                                crop_set = Some(None);
+                            }
+                        }
+                    }
                     if let Some(raw) = d.raw.as_ref().filter(|r| r.is_hdr()) {
                         ui.label(
                             egui::RichText::new(format!("HDR \u{b1}{:.1} EV", raw.ev_step()))
@@ -2593,7 +2677,12 @@ impl App {
                             egui::Image::from_texture((tex.id(), size))
                                 .sense(egui::Sense::click_and_drag()),
                         );
-                        let brushing = editing && brush_on && d.raw.is_some();
+                        let brushing = editing && brush_on && d.raw.is_some() && !d.crop_tool;
+                        let (rw, rh) = d
+                            .raw
+                            .as_ref()
+                            .map(|r| (r.width(), r.height()))
+                            .unwrap_or((1, 1));
                         if brushing {
                             // middle or right drag pans, left drag paints
                             if r.dragged_by(egui::PointerButton::Middle)
@@ -2605,6 +2694,9 @@ impl App {
                                 let u = ((p.x - r.rect.left()) / r.rect.width()).clamp(0.0, 1.0);
                                 let v = ((p.y - r.rect.top()) / r.rect.height()).clamp(0.0, 1.0);
                                 let (x, y) = disp_to_src(u, v, rot, flip);
+                                let (x, y) = process::geometry::view_to_source(
+                                    x, y, rw, rh, straighten, crop_cur,
+                                );
                                 [x, y]
                             };
                             if let Some(p) = r.interact_pointer_pos() {
@@ -2623,15 +2715,15 @@ impl App {
                             }
                             // painted areas: shown while painting, or on request
                             if brush.show_mask || painting {
-                                let key = (strokes.clone(), rot, flip);
+                                let key = (strokes.clone(), rot, flip, straighten, crop_cur);
                                 if d.mask_for.as_ref() != Some(&key) {
                                     d.mask_tex = mask_texture(
                                         ctx,
                                         d.id,
                                         &strokes,
                                         d.raw.as_ref().unwrap(),
-                                        rot,
-                                        flip,
+                                        (rot, flip),
+                                        (straighten, crop_cur),
                                     );
                                     d.mask_for = Some(key);
                                 }
@@ -2668,6 +2760,22 @@ impl App {
                                 );
                                 ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
                             }
+                        } else if d.crop_tool {
+                            let k = aspect
+                                .0
+                                .ratio(iw / ih, aspect.1, aspect.2)
+                                .map(|a| a * ih / iw);
+                            if let Some(c) = crop_marquee(
+                                ui,
+                                &r,
+                                d.tex_gen == d.gen,
+                                crop_cur,
+                                (rot, flip),
+                                k,
+                                &mut crop_drag,
+                            ) {
+                                crop_set = Some(c);
+                            }
                         } else if r.dragged() {
                             d.scroll -= r.drag_delta();
                         }
@@ -2703,6 +2811,15 @@ impl App {
             }
         }
         self.painting = painting;
+        self.doc_crop_drag = crop_drag;
+        if let Some(c) = crop_set {
+            self.st.proc.crop = c;
+            self.proc_dirty = true;
+        }
+        if let Some(a) = straighten_set {
+            self.st.proc.straighten = a;
+            self.proc_dirty = true;
+        }
         if brush_on && !ctx.wants_keyboard_input() {
             let (undo, smaller, bigger) = ctx.input(|i| {
                 (
@@ -2755,8 +2872,116 @@ impl App {
                 d.open = false;
             }
         }
+        self.save_closed_docs();
         self.docs.retain(|d| d.open);
     }
+}
+
+/// The crop marquee of an image window's crop tool, over the whole (uncropped) picture
+/// `r`. Returns the new crop (`[left, top, right, bottom]` of the picture before
+/// rotation and flip, `None` = no crop) when it changed. `ready`: the picture shown is
+/// the uncropped one (not a stale rendering); `k`: imposed width / height in display
+/// coordinates.
+fn crop_marquee(
+    ui: &mut egui::Ui,
+    r: &egui::Response,
+    ready: bool,
+    crop: Option<[f32; 4]>,
+    (rot, flip): (u8, bool),
+    k: Option<f32>,
+    drag: &mut Option<(crate::crop::Grip, Rect, egui::Pos2)>,
+) -> Option<Option<[f32; 4]>> {
+    use egui::{pos2, Color32, Pos2, Stroke as Line};
+    if !ready {
+        return None;
+    }
+    let rect = r.rect;
+    let to_norm = |p: Pos2| {
+        pos2(
+            ((p.x - rect.left()) / rect.width()).clamp(0.0, 1.0),
+            ((p.y - rect.top()) / rect.height()).clamp(0.0, 1.0),
+        )
+    };
+    let from_norm = |p: Pos2| {
+        pos2(
+            rect.left() + p.x * rect.width(),
+            rect.top() + p.y * rect.height(),
+        )
+    };
+    let disp = crop
+        .map(|c| {
+            let (a, b) = src_to_disp(c[0], c[1], rot, flip);
+            let (e, f) = src_to_disp(c[2], c[3], rot, flip);
+            Rect::from_two_pos(pos2(a, b), pos2(e, f))
+        })
+        .unwrap_or(Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)));
+    let on_screen = Rect::from_two_pos(from_norm(disp.min), from_norm(disp.max));
+    // shade what is cropped away, rule of thirds inside
+    let p = ui.painter().with_clip_rect(rect);
+    let shade = Color32::from_black_alpha(150);
+    for s in [
+        Rect::from_x_y_ranges(rect.x_range(), rect.top()..=on_screen.top()),
+        Rect::from_x_y_ranges(rect.x_range(), on_screen.bottom()..=rect.bottom()),
+        Rect::from_x_y_ranges(rect.left()..=on_screen.left(), on_screen.y_range()),
+        Rect::from_x_y_ranges(on_screen.right()..=rect.right(), on_screen.y_range()),
+    ] {
+        p.rect_filled(s, 0.0, shade);
+    }
+    let thin = Line::new(1.0, Color32::from_white_alpha(90));
+    for t in [1.0 / 3.0, 2.0 / 3.0] {
+        let x = on_screen.left() + t * on_screen.width();
+        let y = on_screen.top() + t * on_screen.height();
+        p.line_segment(
+            [pos2(x, on_screen.top()), pos2(x, on_screen.bottom())],
+            thin,
+        );
+        p.line_segment(
+            [pos2(on_screen.left(), y), pos2(on_screen.right(), y)],
+            thin,
+        );
+    }
+    p.rect_stroke(
+        on_screen,
+        0.0,
+        Line::new(1.5, Color32::WHITE),
+        egui::StrokeKind::Middle,
+    );
+    let grip_under =
+        |h: Pos2| crate::crop::grip_at(on_screen, h, 8.0).unwrap_or(crate::crop::Grip::New);
+    if let Some(h) = r.hover_pos() {
+        let g = drag.map(|d| d.0).unwrap_or_else(|| grip_under(h));
+        ui.ctx().set_cursor_icon(g.cursor());
+    }
+    if r.drag_started_by(egui::PointerButton::Primary) {
+        let origin = ui
+            .input(|i| i.pointer.press_origin())
+            .or(r.interact_pointer_pos());
+        if let Some(h) = origin {
+            *drag = Some((grip_under(h), disp, to_norm(h)));
+        }
+    }
+    let mut out = None;
+    if r.dragged_by(egui::PointerButton::Primary) {
+        if let (Some((g, start, from)), Some(h)) = (*drag, r.interact_pointer_pos()) {
+            let n = crate::crop::drag(g, start, from, to_norm(h), k);
+            let n = n.intersect(Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)));
+            if n.width() > 0.01 && n.height() > 0.01 {
+                let (a, b) = disp_to_src(n.min.x, n.min.y, rot, flip);
+                let (e, f) = disp_to_src(n.max.x, n.max.y, rot, flip);
+                let c = [a.min(e), b.min(f), a.max(e), b.max(f)];
+                let whole =
+                    c[0] <= 1e-3 && c[1] <= 1e-3 && c[2] >= 1.0 - 1e-3 && c[3] >= 1.0 - 1e-3;
+                out = Some(if whole { None } else { Some(c) });
+            }
+        }
+    }
+    if r.drag_stopped() {
+        *drag = None;
+    }
+    if r.double_clicked() {
+        out = Some(None);
+    }
+    out
 }
 
 /// Before/after comparison over an image window's picture `r`: the "before" image left
@@ -2876,8 +3101,8 @@ fn mask_texture(
     id: u64,
     strokes: &[Stroke],
     raw: &RawScan,
-    rot: u8,
-    flip: bool,
+    (rot, flip): (u8, bool),
+    (straighten, crop): (f32, Option<[f32; 4]>),
 ) -> Option<TextureHandle> {
     let (w0, h0) = (raw.width().max(1), raw.height().max(1));
     let f = (w0.max(h0) as f32 / 480.0).max(1.0);
@@ -2896,6 +3121,11 @@ fn mask_texture(
         };
         px.copy_from_slice(&[r * 257, g * 257, b * 257, (a * 65535.0) as u16]);
     }
+    let img = if straighten != 0.0 || crop.is_some() {
+        process::geometry::straighten_crop(&img, straighten, crop)
+    } else {
+        img
+    };
     let img = img.transform(rot, flip);
     let rgba: Vec<u8> = img.data.iter().map(|&v| (v >> 8) as u8).collect();
     Some(ctx.load_texture(
@@ -2923,13 +3153,7 @@ pub fn strip_rotation(rotate: u8) -> u8 {
     }
 }
 
-pub fn ext_of(f: Format) -> &'static str {
-    match f {
-        Format::Tiff16 | Format::Tiff8 => "tif",
-        Format::Png16 | Format::Png8 => "png",
-        Format::Jpeg => "jpg",
-    }
-}
+pub use ocs_core::output::ext_of;
 
 pub fn fmt_label(f: Format) -> &'static str {
     match f {
@@ -2987,6 +3211,8 @@ fn gamma_adjust(img: &RawImage, gamma: f32) -> RawImage {
 
 impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.sync_active_edit();
+        self.autosave_documents_now();
         let json = settings::to_json(&self.settings_for_save());
         if json != self.saved_json {
             settings::save_json(&json);
@@ -3003,6 +3229,7 @@ impl eframe::App for App {
         self.run_auto_overview();
         self.pump_renders(ctx);
         self.autosave(ctx, false);
+        self.autosave_documents(ctx, false);
         if !self.script.is_empty() {
             self.run_script(ctx);
         }
@@ -3020,12 +3247,15 @@ impl eframe::App for App {
                 egui::Key::O,
             ))
         }) {
-            if let Some(p) = rfd::FileDialog::new()
-                .add_filter("Images", &["tif", "tiff", "png", "jpg", "jpeg"])
-                .pick_file()
-            {
-                self.open_image(p);
-            }
+            self.open_dialog();
+        }
+        if ctx.input_mut(|i| {
+            i.consume_shortcut(&egui::KeyboardShortcut::new(
+                egui::Modifiers::COMMAND,
+                egui::Key::E,
+            ))
+        }) {
+            self.export_active();
         }
         egui::TopBottomPanel::top("menu")
             .frame(

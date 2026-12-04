@@ -4,6 +4,7 @@ pub mod dust;
 pub mod enhance;
 pub mod film;
 pub mod frames;
+pub mod geometry;
 pub mod hdr;
 pub mod local;
 pub mod planes;
@@ -103,6 +104,11 @@ pub struct ProcessSettings {
     /// Rotation in quarter turns clockwise, horizontal flip.
     pub rotate: u8,
     pub flip: bool,
+    /// Straightening angle in degrees, clockwise, about the centre of the scan.
+    pub straighten: f32,
+    /// Crop `[left, top, right, bottom]`, fractions 0..1 of the straightened scan
+    /// (before rotation and flip). `None` = whole picture.
+    pub crop: Option<[f32; 4]>,
     /// Keep the (cleaned) IR channel as a 4th channel in the output.
     pub keep_ir: bool,
     /// HDR scans: how much of the exposure fusion is used (0 = the merged exposures
@@ -143,6 +149,8 @@ impl Default for ProcessSettings {
             sharpen_threshold: 0.01,
             rotate: 0,
             flip: false,
+            straighten: 0.0,
+            crop: None,
             keep_ir: false,
             hdr_fusion: 1.0,
             local: vec![],
@@ -445,6 +453,9 @@ pub fn finish_cancellable(
         }
     }
     let mut out = p.to_raw(res_x, res_y);
+    if s.straighten != 0.0 || s.crop.is_some() {
+        out = geometry::straighten_crop(&out, s.straighten, s.crop);
+    }
     if s.rotate % 4 != 0 || s.flip {
         out = out.transform(s.rotate, s.flip);
     }

@@ -9,7 +9,7 @@ use crate::app::{ext_of, fmt_label, App};
 use crate::settings;
 use crate::theme;
 
-fn modal_window<'a>(title: &'a str, id: &'a str, area: Rect, size: Vec2) -> egui::Window<'a> {
+pub fn modal_window<'a>(title: &'a str, id: &'a str, area: Rect, size: Vec2) -> egui::Window<'a> {
     egui::Window::new(title)
         .id(egui::Id::new(id))
         .title_bar(false)
@@ -37,6 +37,7 @@ impl App {
         if self.dlg.delete_settings {
             self.delete_settings_dialog(ctx, area);
         }
+        self.document_dialogs(ctx, area);
         if self.dlg.about {
             self.about_dialog(ctx, area);
         }
@@ -149,13 +150,29 @@ impl App {
                         });
                 });
                 ui.checkbox(
-                    &mut self.st.save_raw,
-                    "Also save the raw scan (RGB + infrared TIFF)",
-                );
-                ui.checkbox(
                     &mut self.st.proc.keep_ir,
-                    "Keep the infrared channel in TIFF files",
+                    "Keep the infrared channel in exported TIFF files",
                 );
+                ui.label(
+                    egui::RichText::new(format!(
+                        "The raw scans (DNG) and their edits (XMP) are saved in the \"{}\" folder beside the images.",
+                        self.st.prefs.raw_folder
+                    ))
+                    .small()
+                    .color(theme::pal().text_dim),
+                );
+                egui::Grid::new("film_info").num_columns(2).show(ui, |ui| {
+                    ui.label("Film stock:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.st.film_stock)
+                            .hint_text("e.g. Kodak Portra 400")
+                            .desired_width(200.0),
+                    );
+                    ui.end_row();
+                    ui.label("Roll:");
+                    ui.add(egui::TextEdit::singleline(&mut self.st.roll).desired_width(200.0));
+                    ui.end_row();
+                });
             });
             ui.horizontal(|ui| {
                 ui.add_space(80.0);
@@ -211,10 +228,7 @@ impl App {
                 ),
                 (
                     "After each image",
-                    vec![
-                        ("Save to disk", &mut b.save_to_disk),
-                        ("Batch scan stops on errors", &mut b.stop_on_errors),
-                    ],
+                    vec![("Batch scan stops on errors", &mut b.stop_on_errors)],
                 ),
                 (
                     "After batch scan",
@@ -249,13 +263,9 @@ impl App {
         if let Some(ok) = close {
             self.dlg.batch = false;
             if ok {
-                if self.st.prefs.batch.save_to_disk {
-                    // then the file naming, as Nikon Scan does
-                    self.dlg.file_saving = true;
-                    self.dlg.file_saving_then_scan = true;
-                } else {
-                    self.start_scan();
-                }
+                // then the file naming, as Nikon Scan does (every scan is saved)
+                self.dlg.file_saving = true;
+                self.dlg.file_saving_then_scan = true;
             }
         }
     }

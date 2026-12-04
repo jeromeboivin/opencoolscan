@@ -96,8 +96,37 @@ windows, in a modern dark or light theme (View → Dark Theme). See
 4. **Preview**. Drag on the preview to crop; the zoom button previews the crop at a higher
    resolution. Set the output size and resolution in the Crop palette, and adjust Curves,
    Color Balance, LCH, Unsharp Mask, Digital ICE (dust), ROC/GEM/DEE and Analog Gain.
-5. **Scan**. The image opens in its own window and, with *Save to disk* (Preferences →
-   Single Scan / Batch Scan, on by default), is saved using **File → File Saving Options**.
+5. **Scan**. The image opens in its own window and is saved at once, named by **File →
+   File Saving Options** (see *Raw scans and non-destructive edits* below).
+
+### Raw scans and non-destructive edits
+
+OpenCoolScan works like Lightroom: every scan is kept as a **raw scan** that is never
+modified, and every edit is stored as settings re-applied live on top of it.
+
+```
+Roll12/scan007.tif              export (written at scan time, then by File → Export)
+Roll12/raw/scan007.dng          the raw scan (HDR: also scan007_ev-1.5.dng, scan007_ev+1.5.dng)
+Roll12/raw/scan007.xmp          the edits, saved automatically
+```
+
+* The raw scans are DNG files (linear 16-bit RGB, lossless JPEG XL, with the infrared
+  channel), the edits an XMP sidecar: open formats, described in
+  [docs/RAW_FORMAT.md](docs/RAW_FORMAT.md). The raw folder's name is set in Preferences.
+* **File → Open** a DNG (any exposure of a bracket) or its `.xmp` to edit the scan again
+  with all its settings; opening an export offers to open its raw scan.
+* Edits are written to the sidecar a second after each change. **File → Export** (Ctrl+E)
+  writes the export again; the window title says when it is out of date. **Export As…**
+  writes another file or format.
+* **Crop** in the image window's zoom bar crops and straightens the picture (the raw scan
+  stays whole).
+* **Edit → New Virtual Copy…** makes another version of the same raw scan (exported as
+  `scan007-BW.tif` for a copy named "BW"); **New Snapshot…** remembers the settings, and
+  **Restore Snapshot** brings them back. **File → File Info…** holds the title, caption,
+  keywords, film stock, roll and frame number.
+* When the files of a new scan already exist, OpenCoolScan asks once, before scanning:
+  *Replace* (the old files go to the Trash) or *Keep Both* (next free names). **File →
+  Delete Scan…** moves a scan's raw files, edits and exports to the Trash.
 
 ### HDR scanning and dodge & burn
 
@@ -110,9 +139,8 @@ windows, in a modern dark or light theme (View → Dark Theme). See
   over, blended in a Laplacian pyramid so that no seam shows. Previews and scans take three
   times as long. **Compare HDR off / on**, next to Processed / Natural, splits the preview:
   drag the divider to see the picture without HDR on the left and with it on the right.
-* The three raw exposures are always kept (`…-raw.tif`, `…-raw-ev-2.0.tif`,
-  `…-raw-ev+2.0.tif`), in the raw cache or next to the image with *Also save the raw
-  scan*. **File → Open Raw Scan** on any of them reopens the whole bracket.
+* The three raw exposures are always kept (`…dng`, `…_ev-2.0.dng`, `…_ev+2.0.dng`).
+  **File → Open** on any of them reopens the whole bracket with its edits.
 * Click a scanned image window to edit it, then open the **HDR / Dodge & Burn** palette:
   *Fusion* sets how strongly shadows and highlights are recovered; **Paint** turns the
   image window into a canvas: left drag paints (Dodge lightens, Burn darkens, by the
@@ -138,11 +166,14 @@ ocs eject
 ocs unscratch old.tif -o clean.tif --spots --mask mask.png  # clean an existing scan
 ```
 
-`--save-raw` keeps the unprocessed RGBI scan, so it can be processed again later with
-`ocs process` (different film settings, cleaning or curves) without rescanning.
+Every scan also keeps its raw scan (DNG) and its settings (XMP sidecar) in a `raw`
+folder beside the output (`--raw-folder`); `--film-stock` and `--roll` are stored in the
+sidecar. If the files already exist, the scan stops unless `--replace` or `--keep-both`
+is given. `ocs develop Roll12/` renders every scan of a folder again from its raw scan
+and settings (`--format jpeg`, `--all-copies` for virtual copies), and `ocs process
+scan.dng` renders one with the settings given on the command line.
 `--hdr 2` scans three exposures (−2, 0, +2 EV) and fuses them (`--hdr-fusion` sets the
-strength); with `--save-raw` the three exposures are kept and `ocs process` on the
-`-raw.tif` file picks the other two up again.
+strength); the three are kept as DNGs.
 Run `ocs <command> --help` to see every option.
 
 ## Testing without the scanner

@@ -9,38 +9,7 @@ use ocs_core::output::Format;
 use ocs_core::process::{FilmType, ProcessSettings};
 use ocs_core::scanner::{AutoExposure, Exposure};
 
-/// The scan window's "Film Type" menu.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub enum FilmKind {
-    #[default]
-    Positive,
-    NegColor,
-    NegMono,
-}
-
-impl FilmKind {
-    pub const ALL: [FilmKind; 3] = [FilmKind::Positive, FilmKind::NegColor, FilmKind::NegMono];
-    pub fn label(self) -> &'static str {
-        match self {
-            FilmKind::Positive => "Positive",
-            FilmKind::NegColor => "Neg (Color)",
-            FilmKind::NegMono => "Neg (Mono)",
-        }
-    }
-    pub fn is_negative(self) -> bool {
-        self != FilmKind::Positive
-    }
-}
-
-/// Film type for the processing pipeline from the film type and colour model menus.
-pub fn film_type(kind: FilmKind, grayscale: bool) -> FilmType {
-    match (kind, grayscale) {
-        (FilmKind::Positive, false) => FilmType::Positive,
-        (FilmKind::Positive, true) => FilmType::BwPositive,
-        (FilmKind::NegColor, false) => FilmType::ColorNegative,
-        (FilmKind::NegColor, true) | (FilmKind::NegMono, _) => FilmType::BwNegative,
-    }
-}
+pub use ocs_core::develop::{film_type, FilmKind, ToolEnables};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[allow(clippy::enum_variant_names)] // the palette's own wording: "Keep this …"
@@ -220,22 +189,11 @@ impl Default for BeforeScan {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct SingleScanPrefs {
     pub before: BeforeScan,
-    pub save_to_disk: bool,
     pub close_and_eject: bool,
-}
-
-impl Default for SingleScanPrefs {
-    fn default() -> Self {
-        SingleScanPrefs {
-            before: BeforeScan::default(),
-            save_to_disk: true,
-            close_and_eject: false,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -244,7 +202,6 @@ pub struct BatchScanPrefs {
     pub prompt: bool,
     pub scan_log: bool,
     pub before: BeforeScan,
-    pub save_to_disk: bool,
     pub stop_on_errors: bool,
     pub close_and_eject: bool,
 }
@@ -255,7 +212,6 @@ impl Default for BatchScanPrefs {
             prompt: true,
             scan_log: true,
             before: BeforeScan::default(),
-            save_to_disk: true,
             stop_on_errors: true,
             close_and_eject: false,
         }
@@ -395,6 +351,8 @@ pub struct Prefs {
     pub advanced: AdvancedColor,
     pub preview: PreviewPrefs,
     pub grid: GridPrefs,
+    /// Folder of the raw DNGs and sidecars, inside the folder of the exports.
+    pub raw_folder: String,
 }
 
 impl Default for Prefs {
@@ -412,39 +370,7 @@ impl Default for Prefs {
             advanced: AdvancedColor::default(),
             preview: PreviewPrefs::default(),
             grid: GridPrefs::default(),
-        }
-    }
-}
-
-/// On/off check boxes in the palette title bars.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct ToolEnables {
-    pub curves: bool,
-    pub color_balance: bool,
-    pub usm: bool,
-    pub lch: bool,
-    /// Digital ICE4 Advanced: "Enable Digital ICE" (the mode is `proc.dust`).
-    pub ice: bool,
-    /// "Enable Post Processing" (Digital ROC / GEM).
-    pub post_processing: bool,
-    /// "Enable Digital DEE".
-    pub dee: bool,
-    /// HDR fusion and dodge & burn strokes (OpenCoolScan).
-    pub local: bool,
-}
-
-impl Default for ToolEnables {
-    fn default() -> Self {
-        ToolEnables {
-            curves: true,
-            color_balance: true,
-            usm: true,
-            lch: true,
-            ice: false,
-            post_processing: false,
-            dee: false,
-            local: true,
+            raw_folder: "raw".into(),
         }
     }
 }
@@ -463,12 +389,13 @@ pub struct GuiSettings {
     /// HDR scanning: EV step of the exposure bracket (-step, metered, +step); 0 = off.
     pub hdr_ev: f32,
     pub hw_samples: u8,
-    pub hw_negative: bool,
     pub offset_mm: f64,
     pub out_dir: PathBuf,
     pub naming: FileNaming,
     pub format: Format,
-    pub save_raw: bool,
+    /// Film stock and roll of the next scans (stored in their sidecars).
+    pub film_stock: String,
+    pub roll: String,
     pub film_kind: FilmKind,
     pub grayscale: bool,
     pub proc: ProcessSettings,
@@ -493,7 +420,6 @@ impl Default for GuiSettings {
             passes: 1,
             hdr_ev: 0.0,
             hw_samples: 1,
-            hw_negative: false,
             offset_mm: 0.0,
             out_dir: std::env::var_os("HOME")
                 .map(PathBuf::from)
@@ -502,7 +428,8 @@ impl Default for GuiSettings {
                 .join("OpenCoolScan"),
             naming: FileNaming::default(),
             format: Format::Tiff16,
-            save_raw: false,
+            film_stock: String::new(),
+            roll: String::new(),
             film_kind: FilmKind::NegColor,
             grayscale: false,
             // 35 mm frames are read upright by the LS-40: turn them landscape by default
@@ -559,20 +486,6 @@ pub fn config_dir() -> PathBuf {
 
 pub fn path() -> PathBuf {
     config_dir().join("settings.json")
-}
-
-/// Where every raw (unprocessed) scan is kept when it is not saved next to the image:
-/// `$XDG_CACHE_HOME/opencoolscan/raw` (or `~/.cache/…`); `OCS_RAW_DIR` overrides it.
-pub fn raw_cache_dir() -> PathBuf {
-    if let Some(d) = std::env::var_os("OCS_RAW_DIR") {
-        return PathBuf::from(d);
-    }
-    std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
-        .unwrap_or_else(std::env::temp_dir)
-        .join("opencoolscan")
-        .join("raw")
 }
 
 /// Folder holding the named settings of the Settings menu ("Saved Settings").
@@ -658,7 +571,7 @@ mod tests {
         let mut s = GuiSettings::default();
         s.dpi = 1450;
         s.proc.unscratch = 0.5;
-        s.prefs.single.save_to_disk = false;
+        s.prefs.single.close_and_eject = true;
         let j = to_json(&s);
         let back: GuiSettings = serde_json::from_str(&j).unwrap();
         assert_eq!(back, s);
@@ -667,7 +580,8 @@ mod tests {
             serde_json::from_str(r#"{"dpi": 725, "basename": "x"}"#).unwrap();
         assert_eq!(partial.dpi, 725);
         assert_eq!(partial.naming.prefix, "scan");
-        assert!(partial.prefs.single.save_to_disk);
+        assert!(!partial.prefs.single.close_and_eject);
+        assert_eq!(partial.prefs.raw_folder, "raw");
     }
 
     #[test]

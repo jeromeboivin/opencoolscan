@@ -1,6 +1,6 @@
 # Raw scans and non-destructive edits: file format
 
-Status: **design agreed, not implemented yet** (December 2026). This page is the reference
+Status: **implemented** (December 2026). This page is the reference
 for the implementation and for anyone who wants to read OpenCoolScan files without
 OpenCoolScan.
 
@@ -81,16 +81,18 @@ The scanner's own data, with nothing done to it except what cannot be redone lat
 * 12 or 14 significant bits per sample, scaled to 16 bits by bit replication
   (`v << s | v >> (bits - s)`, as OpenCoolScan already does when reading the scanner).
 * Host multi-pass scans are stored after averaging (the averaged image is the raw).
+* Final scans always include the infrared channel, so dust removal can be turned on
+  later.
 * No dust removal, no cropping, no rotation, no colour correction.
 
 ### Structure
 
 | IFD | NewSubFileType | Content |
 |---|---|---|
-| IFD0 | `1` (reduced resolution) | Thumbnail, 256 px on the long side, 8-bit RGB, uncompressed. Carries the DNG-wide tags and the embedded XMP. |
+| IFD0 | `1` (reduced resolution) | Thumbnail, at most 256 px on the long side, 8-bit RGB, uncompressed. Carries the DNG-wide tags and the embedded XMP. |
 | SubIFD 1 | `0` (main image) | The raw scan: LinearRaw, 3 × 16-bit samples, JPEG XL lossless. |
 | SubIFD 2 | `0x10004` (semantic mask) | The infrared channel, when it was scanned (see below). |
-| SubIFD 3 | `1` (reduced resolution) | Preview, 1024 px on the long side, baseline JPEG, sRGB. |
+| SubIFD 3 | `1` (reduced resolution) | Preview, at most 1024 px on the long side, baseline JPEG, sRGB (`PreviewColorSpace` 2). |
 
 The thumbnail and preview show the picture rendered with the settings in use **at scan
 time**. They are never updated (the DNG is never rewritten); they exist so that file
@@ -116,7 +118,6 @@ managers and other programs show something sensible.
 | ProfileEmbedPolicy | `3` (no restrictions) |
 | RawDataUniqueID | 16 random bytes, different for every DNG |
 | OriginalRawFileName | the DNG's file name when it was written |
-| NewRawImageDigest | MD5 of the main image's pixels, as the DNG specification defines it |
 | XMP (tag 700) | scan metadata, see *Embedded XMP* |
 
 The colour tags only say "these numbers are linear sRGB". They are not a measured
@@ -129,9 +130,10 @@ profile of the scanner: there is no colour calibration of the Coolscan yet.
 | PhotometricInterpretation | `34892` (LinearRaw) |
 | SamplesPerPixel / BitsPerSample | `3` / `16 16 16` |
 | PlanarConfiguration | `1` (interleaved) |
-| Compression | `52546` (JPEG XL), lossless (`JXLDistance` = 0) |
+| Compression | `52546` (JPEG XL), lossless (modular mode) |
 | Tiles | 512 × 512 |
-| BlackLevel / WhiteLevel | `0` / `65535` |
+| BlackLevel / WhiteLevel | `0 0 0` / `65535 65535 65535` (one per sample) |
+| X/YResolution, ResolutionUnit | the scan resolution in dpi |
 | DefaultScale | `1 1` |
 | DefaultCropOrigin / DefaultCropSize | `0 0` / full image (the user's crop is an edit setting) |
 
@@ -349,8 +351,8 @@ history is kept in memory only, for the session.
 | `ocs:Roll` | roll name or number |
 | `ocs:FrameNumber` | frame number on the roll (what's printed on the film, not the scanner frame) |
 
-Film stock, roll and frame are entered once in the scan window for a batch, and can be
-edited per picture afterwards.
+Film stock and roll are entered once for the next scans (File Saving Options), and can be
+edited per picture afterwards (File > File Info), with the frame number.
 
 ### Exports
 
@@ -377,7 +379,9 @@ path, format and options of that version.
 
 * Written automatically about one second after the last change, and when a window closes.
 * Properties and namespaces that OpenCoolScan does not know (written by digiKam,
-  exiftool or another tool) are kept as they are.
+  exiftool, another tool or a newer OpenCoolScan) are kept as they are. A property
+  unknown to it *inside* `ocs:Develop` is not kept when an older version rewrites the
+  file.
 
 ## Exports
 
@@ -435,7 +439,14 @@ ocs-cli develop Roll12/ --format jpeg --all-copies
   made with; moving it to the current version is an explicit user action, because the
   picture changes.
 
-## Reader support (to verify while implementing)
+## Reader support
+
+Checked: exiftool reads every IFD and tag of the DNG (main image as Linear Raw / JPEG XL,
+the infrared semantic mask with its name, the preview), the sidecar and the links of the
+exports. On a real LS-40 colour negative scan, JPEG XL lossless makes the main image 67 %
+of its uncompressed size (65 MB → 44 MB), written and read in about 0.3 s each.
+
+Still to check:
 
 * JPEG XL compression in DNG is part of DNG 1.7 (2023). Lightroom and Camera Raw read it.
   Check darktable/rawspeed, RawTherapee and digiKam (LibRaw) before relying on them; the
@@ -443,7 +454,8 @@ ocs-cli develop Roll12/ --format jpeg --all-copies
   backward version lowered to 1.6.
 * Check that Lightroom and darktable open a DNG with the infrared semantic mask present,
   and that Adobe's `dng_validate` accepts the file without errors.
-* Measure the size of JPEG XL lossless on real scans (film grain compresses poorly).
+* `NewRawImageDigest` is not written yet: a wrong digest would make `dng_validate` fail,
+  so it waits until it can be checked against Adobe's SDK.
 
 ## Out of scope
 

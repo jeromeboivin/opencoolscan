@@ -1278,9 +1278,6 @@ impl App {
                     );
                 });
         });
-        if ui.checkbox(&mut self.st.hw_negative, egui::RichText::new("Let the scanner invert negatives").color(theme::pal().text_dim)).on_hover_text("Nikon's way; otherwise OpenCoolScan inverts in software from the film density (more control).").changed() {
-            self.proc_dirty = true;
-        }
     }
 }
 

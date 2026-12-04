@@ -6,6 +6,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
+use ocs_core::develop::{Develop, FilmKind as EditFilm, ToolEnables};
+use ocs_core::document::Descriptive;
+use ocs_core::library;
 use ocs_core::output::{self, Format};
 use ocs_core::process::{self, Curve, DustMode, FilmType, ProcessSettings};
 use ocs_core::scanner::{AreaMm, AutoExposure, Exposure, Focus, Progress, ScanParams, Scanner};
@@ -89,7 +92,33 @@ enum Cmd {
         #[command(flatten)]
         proc: ProcArgs,
     },
-    /// Process a previously saved raw TIFF (RGB or RGBI) offline.
+    /// Render documents (raw DNG + XMP edits, see docs/RAW_FORMAT.md) to TIFF, PNG or
+    /// JPEG again, with the settings stored in their sidecars.
+    Develop {
+        /// Sidecars (.xmp), DNGs, or folders (their scans and those of their raw folder).
+        #[arg(required = true)]
+        inputs: Vec<PathBuf>,
+        /// Output format (default: the format of the last export, else 16-bit TIFF).
+        #[arg(long, value_enum)]
+        format: Option<FormatArg>,
+        /// Folder of the exports (default: where the last export was written, else the
+        /// folder above the raw folder).
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// Also render every virtual copy.
+        #[arg(long)]
+        all_copies: bool,
+        /// Render this virtual copy only.
+        #[arg(long, conflicts_with = "all_copies")]
+        copy: Option<String>,
+        /// Name of the raw folder looked into when a folder is given.
+        #[arg(long, default_value = "raw")]
+        raw_folder: String,
+        #[arg(long, default_value_t = 95)]
+        jpeg_quality: u8,
+    },
+    /// Process a raw scan (DNG or its XMP sidecar, or a 16-bit TIFF) offline with the
+    /// settings given on the command line.
     Process {
         input: PathBuf,
         #[arg(short, long)]
@@ -193,9 +222,6 @@ struct ScanArgs {
     /// Hardware multi-sampling (LS-50/LS-5000 only).
     #[arg(long, default_value_t = 1)]
     samples: u8,
-    /// Let the scanner invert negatives (Nikon-style). Default: software inversion.
-    #[arg(long)]
-    hw_negative: bool,
     /// Lines per READ command (16 verified on a real LS-40).
     #[arg(long, default_value_t = 16)]
     lines_per_read: u32,
@@ -206,10 +232,22 @@ struct ScanArgs {
     /// Shift the frame position along the film, in mm (+ towards the strip end).
     #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
     offset_mm: f64,
-    /// Also save the unprocessed raw scan (16-bit RGB/RGBI TIFF) next to the output
-    /// (with --hdr: the three exposures, `-raw.tif`, `-raw-ev-X.tif`, `-raw-ev+X.tif`).
+    /// Folder of the raw scans (DNG, never modified) and their edits (XMP sidecar),
+    /// inside the folder of the output.
+    #[arg(long, default_value = "raw")]
+    raw_folder: String,
+    /// Film stock, stored in the scans' sidecars.
     #[arg(long)]
-    save_raw: bool,
+    film_stock: Option<String>,
+    /// Roll name or number, stored in the scans' sidecars.
+    #[arg(long)]
+    roll: Option<String>,
+    /// Files of these scans already exist: move them to the Trash first.
+    #[arg(long, conflicts_with = "keep_both")]
+    replace: bool,
+    /// Files of these scans already exist: give the new scans the next free names.
+    #[arg(long)]
+    keep_both: bool,
     /// HDR scan: three exposures (-EV, metered, +EV) fused to keep detail in both the
     /// shadows and the highlights, e.g. `--hdr 1.5`.
     #[arg(long)]
@@ -243,6 +281,29 @@ enum FilmArg {
     BwNegative,
     BwPositive,
 }
+
+#[derive(Copy, Clone, ValueEnum, PartialEq)]
+enum FormatArg {
+    Tiff16,
+    Tiff8,
+    Png16,
+    Png8,
+    Jpeg,
+}
+
+impl FormatArg {
+    fn format(self) -> Format {
+        match self {
+            FormatArg::Tiff16 => Format::Tiff16,
+            FormatArg::Tiff8 => Format::Tiff8,
+            FormatArg::Png16 => Format::Png16,
+            FormatArg::Png8 => Format::Png8,
+            FormatArg::Jpeg => Format::Jpeg,
+        }
+    }
+}
+
+use ocs_core::output::ext_of;
 
 #[derive(Copy, Clone, ValueEnum, PartialEq)]
 enum DustArg {
@@ -310,6 +371,26 @@ struct ProcArgs {
 }
 
 impl ProcArgs {
+    /// The edit stored in the sidecars of new scans.
+    fn develop(&self) -> Develop {
+        let proc = self.settings(false);
+        Develop {
+            enables: ToolEnables {
+                ice: proc.dust != DustMode::Off,
+                post_processing: proc.restore_colors > 0.0 || proc.grain > 0.0,
+                dee: proc.shadows > 0.0 || proc.highlights > 0.0,
+                ..Default::default()
+            },
+            film_kind: match self.film {
+                FilmArg::Positive | FilmArg::BwPositive => EditFilm::Positive,
+                FilmArg::Negative => EditFilm::NegColor,
+                FilmArg::BwNegative => EditFilm::NegMono,
+            },
+            grayscale: self.film == FilmArg::BwPositive,
+            proc,
+        }
+    }
+
     fn settings(&self, hw_inverted: bool) -> ProcessSettings {
         ProcessSettings {
             film: match self.film {
@@ -501,8 +582,9 @@ fn report(rep: &process::ProcessReport) {
 
 fn cmd_scan(cli: &Cli, a: &ScanArgs) -> Result<()> {
     let mut sc = open(cli)?;
-    let settings = a.proc.settings(a.hw_negative);
-    let wants_ir = settings.dust != DustMode::Off || a.proc.keep_ir || a.save_raw;
+    let settings = a.proc.settings(false);
+    // the raw DNGs keep the infrared channel: dust removal stays possible later
+    let wants_ir = true;
     let mut exposure = Exposure {
         multiplier: a.gain,
         ..Default::default()
@@ -531,7 +613,7 @@ fn cmd_scan(cli: &Cli, a: &ScanArgs) -> Result<()> {
         frame: 1,
         bits: a.bits,
         infrared: wants_ir,
-        hw_negative: a.hw_negative,
+        hw_negative: false,
         hw_samples: a.samples,
         exposure,
         auto_exposure: match a.ae {
@@ -548,7 +630,7 @@ fn cmd_scan(cli: &Cli, a: &ScanArgs) -> Result<()> {
         lines_per_read: a.lines_per_read,
         offset_mm: a.offset_mm,
     };
-    let negative = settings.film.is_negative() && !a.hw_negative;
+    let negative = settings.film.is_negative();
     // (label, params) for each scan
     let jobs: Vec<(u32, ScanParams)> = if a.auto_frames {
         let mut pp = progress_printer("detect".into());
@@ -598,7 +680,53 @@ fn cmd_scan(cli: &Cli, a: &ScanArgs) -> Result<()> {
             .collect()
     };
     let multi = jobs.len() > 1;
-    for (i, (f, mut p)) in jobs.into_iter().enumerate() {
+    // every scan is saved as a document: raw DNGs + sidecar, and the output as its export
+    let evs = library::bracket_evs(a.hdr);
+    let mut targets = vec![];
+    for (f, _) in &jobs {
+        let path = out_path(&a.output, *f, multi);
+        let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
+        let raw_dir = library::raw_dir(&dir, &a.raw_folder);
+        let ext = path
+            .extension()
+            .map(|e| e.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "tif".into());
+        let stem = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| format!("scan-{f}"));
+        targets.push((dir, raw_dir, stem, ext));
+    }
+    let clashing: Vec<&str> = targets
+        .iter()
+        .filter(|(d, r, s, e)| library::clashes(d, r, s, &evs, e))
+        .map(|t| t.2.as_str())
+        .collect();
+    if !clashing.is_empty() && !a.replace && !a.keep_both {
+        anyhow::bail!(
+            "files of {} already exist: use --replace (old files to the Trash) or --keep-both (next free names)",
+            clashing.join(", ")
+        );
+    }
+    if a.keep_both {
+        // every frame of a batch has the same folders and extension
+        if let Some((d, r, _, e)) = targets.first().cloned() {
+            let stems: Vec<String> = targets.iter().map(|t| t.2.clone()).collect();
+            for (t, s) in targets
+                .iter_mut()
+                .zip(library::free_stems(&d, &r, &stems, &evs, &e))
+            {
+                t.2 = s;
+            }
+        }
+    }
+    let develop = a.proc.develop();
+    let meta = Descriptive {
+        film_stock: a.film_stock.clone().unwrap_or_default(),
+        roll: a.roll.clone().unwrap_or_default(),
+        ..Default::default()
+    };
+    for (i, ((f, mut p), (dir, raw_dir, stem, ext))) in jobs.into_iter().zip(targets).enumerate() {
         if i > 0 && a.focus.is_none() && !a.no_focus {
             p.focus = Focus::AutoCentre; // refocus each frame (film flatness varies)
         }
@@ -622,17 +750,146 @@ fn cmd_scan(cli: &Cli, a: &ScanArgs) -> Result<()> {
                 &mut |_pass, pr| pp(pr),
             )?),
         };
-        let path = out_path(&a.output, f, multi);
-        if a.save_raw {
-            let rp = path.with_file_name(format!(
-                "{}-raw.tif",
-                path.file_stem().unwrap_or_default().to_string_lossy()
-            ));
-            output::save_scan(&raw, &rp)?;
+        let path = dir.join(format!("{stem}.{ext}"));
+        if a.replace {
+            let gone = library::trash_frame(&dir, &raw_dir, &stem, &raw.ev, &ext)?;
+            if !gone.is_empty() {
+                eprintln!("{stem}: {} earlier file(s) moved to the Trash", gone.len());
+            }
         }
         let (img, rep) = process::process_scan(&raw, &settings);
         report(&rep);
-        save(&img, &path, a.eight_bit)?;
+        let info = library::scan_info_of(&sc, &p, &raw, a.passes);
+        let (sidecar, mut doc) =
+            library::save_scan(&raw_dir, &stem, &raw, &info, &develop, &meta, Some(&img))?;
+        let fmt = Format::from_path(&path, !a.eight_bit);
+        library::export(
+            &mut doc,
+            &sidecar,
+            "",
+            &img,
+            &path,
+            fmt,
+            95,
+            settings.keep_ir,
+        )?;
+        doc.save(&sidecar)?;
+        eprintln!(
+            "saved {} ({}x{}, {} ch), raw scan {}",
+            path.display(),
+            img.width,
+            img.height,
+            img.channels,
+            sidecar.display()
+        );
+    }
+    Ok(())
+}
+
+/// The sidecars named by the `develop` arguments: sidecars, DNGs, or folders (their
+/// sidecars and those of their raw folder).
+fn sidecars(inputs: &[PathBuf], raw_folder: &str) -> Result<Vec<PathBuf>> {
+    let mut v = vec![];
+    for p in inputs {
+        if p.is_dir() {
+            for d in [p.clone(), library::raw_dir(p, raw_folder)] {
+                let Ok(rd) = std::fs::read_dir(&d) else {
+                    continue;
+                };
+                let mut found: Vec<PathBuf> = rd
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|f| f.extension().is_some_and(|e| e.eq_ignore_ascii_case("xmp")))
+                    .collect();
+                found.sort();
+                v.extend(found);
+            }
+        } else if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("dng")) {
+            let dir = p.parent().unwrap_or(Path::new("."));
+            v.push(library::sidecar_path(dir, &library::stem_of(p)));
+        } else {
+            v.push(p.clone());
+        }
+    }
+    v.sort();
+    v.dedup();
+    if v.is_empty() {
+        anyhow::bail!("no scan found in {inputs:?}");
+    }
+    Ok(v)
+}
+
+fn cmd_develop(
+    inputs: &[PathBuf],
+    format: Option<FormatArg>,
+    output: Option<&Path>,
+    all_copies: bool,
+    copy: Option<&str>,
+    raw_folder: &str,
+    jpeg_quality: u8,
+) -> Result<()> {
+    for sidecar in sidecars(inputs, raw_folder)? {
+        let o = library::open_document(&sidecar)?;
+        for w in &o.warnings {
+            eprintln!("warning: {w}");
+        }
+        let sidecar = o.sidecar;
+        let mut doc = o.doc;
+        let stem = library::stem_of(&sidecar);
+        let raw_dir = sidecar.parent().unwrap_or(Path::new(".")).to_path_buf();
+        let versions: Vec<String> = match copy {
+            Some(c) => vec![c.to_string()],
+            None if all_copies => std::iter::once(String::new())
+                .chain(doc.copies.iter().map(|c| c.name.clone()))
+                .collect(),
+            None => vec![String::new()],
+        };
+        for v in versions {
+            let Some(develop) = doc.develop_of(&v).cloned() else {
+                anyhow::bail!("{}: no virtual copy named \"{v}\"", sidecar.display());
+            };
+            let last = doc.last_export(&v).cloned();
+            let fmt = format
+                .map(FormatArg::format)
+                .or(last.as_ref().map(|x| x.format))
+                .unwrap_or(Format::Tiff16);
+            let quality = match (format, &last) {
+                (None, Some(x)) => x.jpeg_quality,
+                _ => jpeg_quality,
+            };
+            let keep_ir = last.as_ref().is_some_and(|x| x.keep_ir);
+            let last_path = last
+                .as_ref()
+                .map(|x| library::normalize(&raw_dir.join(&x.path)));
+            let name = library::export_name(&stem, &v, ext_of(fmt));
+            let target = match (output, &last_path) {
+                (Some(dir), _) => dir.join(name),
+                (None, Some(p)) if format.is_none() => p.clone(),
+                (None, Some(p)) => p.with_file_name(name),
+                (None, None) => {
+                    let in_raw = raw_dir.file_name().is_some_and(|n| n == raw_folder);
+                    match raw_dir.parent().filter(|_| in_raw) {
+                        Some(d) => d.join(name),
+                        None => raw_dir.join(name),
+                    }
+                }
+            };
+            let img = library::render(&o.scan, &develop, keep_ir);
+            library::export(&mut doc, &sidecar, &v, &img, &target, fmt, quality, keep_ir)?;
+            eprintln!(
+                "saved {} ({}x{}, {} ch){}",
+                target.display(),
+                img.width,
+                img.height,
+                img.channels,
+                if v.is_empty() {
+                    String::new()
+                } else {
+                    format!(", virtual copy \"{v}\"")
+                }
+            );
+        }
+        doc.save(&sidecar)?;
     }
     Ok(())
 }
@@ -850,8 +1107,16 @@ fn main() -> Result<()> {
             proc,
             eight_bit,
         } => {
-            // the other exposures of an HDR scan are picked up from beside the file
-            let raw = output::load_scan(input)?;
+            // a document brings every exposure of its HDR bracket
+            let raw = if library::is_document_file(input) {
+                let o = library::open_document(input)?;
+                for w in &o.warnings {
+                    eprintln!("warning: {w}");
+                }
+                o.scan
+            } else {
+                process::RawScan::single(output::load(input)?)
+            };
             if raw.is_hdr() {
                 eprintln!("HDR scan: exposures {:?} EV", raw.ev);
             }
@@ -859,6 +1124,23 @@ fn main() -> Result<()> {
             report(&rep);
             save(&img, output, *eight_bit)?;
         }
+        Cmd::Develop {
+            inputs,
+            format,
+            output,
+            all_copies,
+            copy,
+            raw_folder,
+            jpeg_quality,
+        } => cmd_develop(
+            inputs,
+            *format,
+            output.as_deref(),
+            *all_copies,
+            copy.as_deref(),
+            raw_folder,
+            *jpeg_quality,
+        )?,
         Cmd::Split {
             input,
             output,

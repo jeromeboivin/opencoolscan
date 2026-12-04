@@ -12,8 +12,12 @@
 //! * [`sim`]: a byte-accurate simulated LS-40 for testing without hardware,
 //! * [`workflow`]: preview / batch strip / multi-pass helpers.
 
+pub mod develop;
+pub mod dng;
+pub mod document;
 pub mod error;
 pub mod image;
+pub mod library;
 pub mod output;
 pub mod process;
 pub mod protocol;
@@ -21,6 +25,7 @@ pub mod scanner;
 pub mod sim;
 pub mod transport;
 pub mod workflow;
+pub mod xmp;
 
 pub use error::{Error, Result};
 pub use image::RawImage;

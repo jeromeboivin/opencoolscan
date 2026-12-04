@@ -1,8 +1,10 @@
-//! Time the HDR pipeline on a saved raw bracket: hdr_bench RAW.tif [downsample]
+//! Time the HDR pipeline on a saved raw bracket: hdr_bench SCAN.dng|SCAN.xmp [downsample]
 use ocs_core::process::{self, FilmType, ProcessSettings, Stroke};
 fn main() {
     let a: Vec<String> = std::env::args().collect();
-    let scan = ocs_core::output::load_scan(std::path::Path::new(&a[1])).unwrap();
+    let scan = ocs_core::library::open_document(std::path::Path::new(&a[1]))
+        .unwrap()
+        .scan;
     let f: u32 = a.get(2).and_then(|s| s.parse().ok()).unwrap_or(1);
     let t = std::time::Instant::now();
     let scan = scan.downsample(f);

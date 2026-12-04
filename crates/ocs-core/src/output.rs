@@ -1,7 +1,6 @@
 //! Writing images: TIFF (8/16-bit, gray/RGB/RGB+IR, with DPI), PNG, JPEG.
 
 use std::fs::File;
-use std::io::BufWriter;
 use std::path::Path;
 
 use tiff::encoder::{colortype, Rational, TiffEncoder};
@@ -46,6 +45,27 @@ impl Format {
     }
 }
 
+/// Write `data` to `path` safely: to a temporary file in the same folder, flushed, then
+/// renamed over the target, so a crash never leaves a half-written file.
+pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let tmp = path.with_file_name(format!(".{name}.tmp-{}", std::process::id()));
+    let res = (|| {
+        let mut f = File::create(&tmp)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, path)
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    Ok(res?)
+}
+
 fn to8(d: &[u16]) -> Vec<u8> {
     d.iter()
         .map(|&v| ((v as u32 * 255 + 32767) / 65535) as u8)
@@ -53,8 +73,19 @@ fn to8(d: &[u16]) -> Vec<u8> {
 }
 
 pub fn save(img: &RawImage, path: &Path, fmt: Format, jpeg_quality: u8) -> Result<()> {
+    save_with_xmp(img, path, fmt, jpeg_quality, None)
+}
+
+/// [`save`], with an XMP packet embedded (TIFF tag 700, JPEG APP1, PNG `iTXt`).
+pub fn save_with_xmp(
+    img: &RawImage,
+    path: &Path,
+    fmt: Format,
+    jpeg_quality: u8,
+    xmp: Option<&str>,
+) -> Result<()> {
     match fmt {
-        Format::Tiff16 | Format::Tiff8 => save_tiff(img, path, fmt == Format::Tiff16),
+        Format::Tiff16 | Format::Tiff8 => save_tiff(img, path, fmt == Format::Tiff16, xmp),
         Format::Png16 | Format::Png8 | Format::Jpeg => {
             // PNG/JPEG: no IR channel (would be read as alpha)
             let img = if img.channels == 4 {
@@ -77,21 +108,97 @@ pub fn save(img: &RawImage, path: &Path, fmt: Format, jpeg_quality: u8) -> Resul
                     image::ImageBuffer::from_raw(w, h, to8(&img.data)).unwrap(),
                 ),
             };
+            let mut buf = vec![];
             if fmt == Format::Jpeg {
-                let f = BufWriter::new(File::create(path)?);
-                let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(f, jpeg_quality);
+                let enc =
+                    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, jpeg_quality);
                 dynimg
                     .write_with_encoder(enc)
-                    .map_err(|e| Error::Image(e.to_string()))
+                    .map_err(|e| Error::Image(e.to_string()))?;
+                if let Some(x) = xmp {
+                    buf = jpeg_with_xmp(&buf, x);
+                }
             } else {
-                dynimg.save(path).map_err(|e| Error::Image(e.to_string()))
+                dynimg
+                    .write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
+                    .map_err(|e| Error::Image(e.to_string()))?;
+                if let Some(x) = xmp {
+                    buf = png_with_xmp(&buf, x);
+                }
             }
+            write_atomic(path, &buf)
         }
     }
 }
 
-fn save_tiff(img: &RawImage, path: &Path, sixteen: bool) -> Result<()> {
-    let f = BufWriter::new(File::create(path)?);
+/// JPEG with an XMP APP1 segment after SOI and the JFIF APP0 segment (left out, with a
+/// warning, when it does not fit in 64 KB).
+fn jpeg_with_xmp(jpeg: &[u8], xmp: &str) -> Vec<u8> {
+    const NS: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
+    let len = 2 + NS.len() + xmp.len();
+    if len > 0xFFFF || jpeg.len() < 4 {
+        log::warn!(
+            "XMP packet too large for a JPEG ({} bytes): not embedded",
+            xmp.len()
+        );
+        return jpeg.to_vec();
+    }
+    // after SOI, and after APP0 (JFIF) when the file starts with it
+    let mut at = 2;
+    if jpeg[2..4] == [0xFF, 0xE0] && jpeg.len() >= 6 {
+        at = (4 + u16::from_be_bytes([jpeg[4], jpeg[5]]) as usize).min(jpeg.len());
+    }
+    let mut out = Vec::with_capacity(jpeg.len() + len + 2);
+    out.extend_from_slice(&jpeg[..at]);
+    out.extend_from_slice(&[0xFF, 0xE1]);
+    out.extend_from_slice(&(len as u16).to_be_bytes());
+    out.extend_from_slice(NS);
+    out.extend_from_slice(xmp.as_bytes());
+    out.extend_from_slice(&jpeg[at..]);
+    out
+}
+
+/// File extension of a format.
+pub fn ext_of(f: Format) -> &'static str {
+    match f {
+        Format::Tiff16 | Format::Tiff8 => "tif",
+        Format::Png16 | Format::Png8 => "png",
+        Format::Jpeg => "jpg",
+    }
+}
+
+/// PNG with an `iTXt` chunk `XML:com.adobe.xmp` before the image data.
+fn png_with_xmp(png: &[u8], xmp: &str) -> Vec<u8> {
+    let mut data = b"XML:com.adobe.xmp\0\0\0\0\0".to_vec();
+    data.extend_from_slice(xmp.as_bytes());
+    let mut chunk = (data.len() as u32).to_be_bytes().to_vec();
+    let mut body = b"iTXt".to_vec();
+    body.extend_from_slice(&data);
+    chunk.extend_from_slice(&body);
+    chunk.extend_from_slice(&crc32fast::hash(&body).to_be_bytes());
+    // after the signature and IHDR (8 + 4 + 4 + 13 + 4 bytes)
+    let at = 8 + 25;
+    if png.len() < at {
+        return png.to_vec();
+    }
+    let mut out = png[..at].to_vec();
+    out.extend_from_slice(&chunk);
+    out.extend_from_slice(&png[at..]);
+    out
+}
+
+fn save_tiff(img: &RawImage, path: &Path, sixteen: bool, xmp: Option<&str>) -> Result<()> {
+    let mut buf = std::io::Cursor::new(Vec::new());
+    write_tiff(img, &mut buf, sixteen, xmp)?;
+    write_atomic(path, buf.get_ref())
+}
+
+fn write_tiff(
+    img: &RawImage,
+    f: &mut std::io::Cursor<Vec<u8>>,
+    sixteen: bool,
+    xmp: Option<&str>,
+) -> Result<()> {
     let mut enc = TiffEncoder::new(f).map_err(|e| Error::Image(e.to_string()))?;
     let (w, h) = (img.width, img.height);
     let rx = Rational {
@@ -113,6 +220,11 @@ fn save_tiff(img: &RawImage, path: &Path, sixteen: bool) -> Result<()> {
             im.encoder()
                 .write_tag(tiff::tags::Tag::Software, "OpenCoolScan")
                 .map_err(|e| Error::Image(e.to_string()))?;
+            if let Some(x) = xmp {
+                im.encoder()
+                    .write_tag(tiff::tags::Tag::Unknown(700), x.as_bytes())
+                    .map_err(|e| Error::Image(e.to_string()))?;
+            }
             im.write_data($data)
                 .map_err(|e| Error::Image(e.to_string()))?;
         }};
@@ -174,82 +286,4 @@ pub fn load(path: &Path) -> Result<RawImage> {
         bits,
         data,
     })
-}
-
-/// File of one exposure of an HDR scan, next to the metered exposure's raw file:
-/// `scan-raw.tif` → `scan-raw-ev-2.0.tif`, `scan-raw-ev+2.0.tif`.
-pub fn bracket_path(base: &Path, ev: f32) -> std::path::PathBuf {
-    if ev == 0.0 {
-        return base.to_path_buf();
-    }
-    let stem = base.file_stem().and_then(|s| s.to_str()).unwrap_or("scan");
-    let ext = base.extension().and_then(|s| s.to_str()).unwrap_or("tif");
-    base.with_file_name(format!("{stem}-ev{ev:+.1}.{ext}"))
-}
-
-/// Save a raw scan (16-bit TIFF): the metered exposure at `base`, the other exposures of
-/// an HDR bracket beside it (see [`bracket_path`]). Returns every file written.
-pub fn save_scan(scan: &crate::process::RawScan, base: &Path) -> Result<Vec<std::path::PathBuf>> {
-    let mut written = vec![];
-    for (img, &ev) in scan.exposures.iter().zip(&scan.ev) {
-        let p = bracket_path(base, ev);
-        save(img, &p, Format::Tiff16, 95)?;
-        written.push(p);
-    }
-    Ok(written)
-}
-
-/// EV of a bracket file name made by [`bracket_path`], and the metered exposure's path.
-fn parse_bracket(path: &Path) -> Option<(std::path::PathBuf, f32)> {
-    let stem = path.file_stem()?.to_str()?;
-    let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("tif");
-    let k = stem.rfind("-ev")?;
-    let ev: f32 = stem[k + 3..].parse().ok()?;
-    if !stem[k + 3..].starts_with(['+', '-']) {
-        return None;
-    }
-    Some((path.with_file_name(format!("{}.{ext}", &stem[..k])), ev))
-}
-
-/// Load a raw scan for reprocessing, with the other exposures of its HDR bracket when
-/// they are beside it (any file of the bracket can be given).
-pub fn load_scan(path: &Path) -> Result<crate::process::RawScan> {
-    let base = match parse_bracket(path) {
-        Some((b, _)) if b.exists() => b,
-        _ => path.to_path_buf(),
-    };
-    let mut v = vec![(0.0f32, load(&base)?)];
-    let stem = base
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or_default()
-        .to_string();
-    if let Some(dir) = base
-        .parent()
-        .filter(|d| !d.as_os_str().is_empty())
-        .or(Some(Path::new(".")))
-    {
-        if let Ok(rd) = std::fs::read_dir(dir) {
-            let mut others: Vec<(f32, std::path::PathBuf)> = rd
-                .filter_map(|e| e.ok().map(|e| e.path()))
-                .filter_map(|p| {
-                    let (b, ev) = parse_bracket(&p)?;
-                    (b.file_stem()?.to_str()? == stem && ev != 0.0).then_some((ev, p))
-                })
-                .collect();
-            others.sort_by(|a, b| a.0.total_cmp(&b.0));
-            for (ev, p) in others {
-                let img = load(&p)?;
-                if img.width == v[0].1.width && img.height == v[0].1.height {
-                    v.push((ev, img));
-                } else {
-                    log::warn!(
-                        "{}: size differs from the metered exposure, ignored",
-                        p.display()
-                    );
-                }
-            }
-        }
-    }
-    Ok(crate::process::RawScan::bracket(v))
 }

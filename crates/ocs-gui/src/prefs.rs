@@ -171,9 +171,9 @@ impl App {
                                     }
                                 }
                                 ui.add_space(6.0);
-                                ui.label("Raw scans (unprocessed, to re-process without rescanning):");
-                                ui.add(egui::Label::new(egui::RichText::new(crate::settings::raw_cache_dir().display().to_string()).background_color(theme::pal().surface2)).truncate());
-                                ui.label(egui::RichText::new("Kept there unless \"Also save the raw scan\" saves them next to the images (File Saving Options). Reopen them with File > Open Raw Scan.").small().color(theme::pal().text_dim));
+                                ui.label("Folder for raw scans (DNG) and their edits (XMP), inside the folder of the images:");
+                                ui.add(egui::TextEdit::singleline(&mut p.raw_folder).desired_width(160.0).hint_text("raw"));
+                                ui.label(egui::RichText::new("Every scan is saved: its raw scan is never changed, its edits are re-applied when you open it again (File > Open).").small().color(theme::pal().text_dim));
                                 ui.add_space(6.0);
                                 ui.label("Folder for Scanned Images:");
                                 ui.add(egui::Label::new(egui::RichText::new(self.st.out_dir.display().to_string()).background_color(theme::pal().surface2)).truncate());
@@ -186,7 +186,6 @@ impl App {
                             3 => {
                                 group(ui, "Before scan", |ui| before_scan(ui, &mut p.single.before));
                                 group(ui, "After scan", |ui| {
-                                    ui.checkbox(&mut p.single.save_to_disk, "Save to disk");
                                     ui.checkbox(&mut p.single.close_and_eject, "Close window and eject film");
                                 });
                             }
@@ -197,7 +196,6 @@ impl App {
                                 });
                                 group(ui, "Before each image", |ui| before_scan(ui, &mut p.batch.before));
                                 group(ui, "After each image", |ui| {
-                                    ui.checkbox(&mut p.batch.save_to_disk, "Save to disk");
                                     ui.checkbox(&mut p.batch.stop_on_errors, "Stop on errors");
                                 });
                                 group(ui, "After batch scan", |ui| {

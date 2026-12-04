@@ -5,6 +5,7 @@ mod app;
 mod crop;
 mod curves;
 mod dialogs;
+mod documents;
 mod docview;
 mod palettes;
 mod prefs;
