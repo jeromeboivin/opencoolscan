@@ -1,7 +1,7 @@
 //! "Tool Palette 1": the tool chest of Nikon Scan with its eleven palettes (Layout Tools,
 //! Information, Crop, Curves, Color Balance, Unsharp Mask, LCH Editor, Digital ICE4
 //! Advanced, Analog Gain, Scan Image Enhancer, Scanner Extras), each mapped onto the
-//! OpenCoolScan pipeline.
+//! OpenCoolScan pipeline, plus OpenCoolScan's own "HDR / Dodge & Burn".
 
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 
@@ -20,7 +20,7 @@ pub struct PaletteDef {
     pub menu: bool,
 }
 
-pub const PALETTES: [PaletteDef; 11] = [
+pub const PALETTES: [PaletteDef; 12] = [
     PaletteDef {
         key: "layout",
         title: "Layout Tools",
@@ -75,6 +75,11 @@ pub const PALETTES: [PaletteDef; 11] = [
         key: "extras",
         title: "Scanner Extras",
         menu: false,
+    },
+    PaletteDef {
+        key: "local",
+        title: "HDR / Dodge & Burn",
+        menu: true,
     },
 ];
 
@@ -350,6 +355,7 @@ impl App {
                                             "ice" => self.p_ice(ui),
                                             "analog" => self.p_analog(ui),
                                             "sie" => self.p_sie(ui),
+                                            "local" => self.p_local(ui),
                                             _ => self.p_extras(ui),
                                         }
                                         if self.st.proc != before || self.st.enables != en_before {
@@ -371,6 +377,7 @@ impl App {
             "colorbal" => Some(e.color_balance),
             "usm" => Some(e.usm),
             "lch" => Some(e.lch),
+            "local" => Some(e.local),
             _ => None,
         }
     }
@@ -382,6 +389,7 @@ impl App {
             "colorbal" => e.color_balance = !e.color_balance,
             "usm" => e.usm = !e.usm,
             "lch" => e.lch = !e.lch,
+            "local" => e.local = !e.local,
             _ => {}
         }
     }
@@ -409,6 +417,11 @@ impl App {
                 p.sharpen_threshold = d.sharpen_threshold;
             }
             "lch" => p.lch = Default::default(),
+            "local" => {
+                p.hdr_fusion = d.hdr_fusion;
+                p.local.clear();
+                self.st.brush = Default::default();
+            }
             "ice" => {
                 p.dust = DustMode::Normal;
                 p.restore_colors = 0.0;
@@ -1208,6 +1221,32 @@ impl App {
             .on_hover_text("The LS-40 has no hardware multi-sampling: scan several times and average (less noise in dense areas).");
         }
         theme::etched(ui);
+        theme::label(ui, "HDR Scanning (OpenCoolScan)");
+        ui.horizontal(|ui| {
+            ui.add_space(20.0);
+            let label = |ev: f32| {
+                if ev <= 0.0 {
+                    "Off (1 exposure)".to_string()
+                } else {
+                    format!("3 exposures, \u{b1}{ev} EV")
+                }
+            };
+            egui::ComboBox::from_id_salt("hdr_ev")
+                .width(190.0)
+                .selected_text(label(self.st.hdr_ev))
+                .show_ui(ui, |ui| {
+                    for ev in [0.0f32, 1.0, 1.5, 2.0, 3.0] {
+                        ui.selectable_value(&mut self.st.hdr_ev, ev, label(ev));
+                    }
+                });
+        })
+        .response
+        .on_hover_text(
+            "Scan each frame three times: metered, darker and brighter (focus and exposure locked), \
+             then fuse them to keep detail in both the shadows and the highlights. \
+             The three raw exposures are kept, for dodge & burn later. Takes three times as long.",
+        );
+        theme::etched(ui);
         theme::label(ui, "Exposure (OpenCoolScan)");
         ui.horizontal(|ui| {
             ui.add_space(20.0);
@@ -1234,6 +1273,140 @@ impl App {
         });
         if ui.checkbox(&mut self.st.hw_negative, egui::RichText::new("Let the scanner invert negatives").color(theme::pal().text_dim)).on_hover_text("Nikon's way; otherwise OpenCoolScan inverts in software from the film density (more control).").changed() {
             self.proc_dirty = true;
+        }
+    }
+}
+
+impl App {
+    /// OpenCoolScan's "HDR / Dodge & Burn" palette: exposure fusion of HDR scans and the
+    /// dodge & burn brush of image windows.
+    fn p_local(&mut self, ui: &mut Ui) {
+        let pl = theme::pal();
+        let on = self.st.enables.local;
+        let doc = match self.target {
+            crate::app::Target::Doc(id) => self.docs.iter().find(|d| d.id == id),
+            crate::app::Target::Scan => None,
+        };
+        let hdr = doc
+            .and_then(|d| d.raw.as_ref())
+            .filter(|r| r.is_hdr())
+            .cloned();
+        let editable = doc.is_some_and(|d| d.raw.is_some());
+
+        theme::label(ui, "HDR Fusion");
+        let mut f = self.st.proc.hdr_fusion * 100.0;
+        if nslider(ui, "Fusion:", &mut f, 0.0..=100.0, 5.0, 0, "%", on) {
+            self.st.proc.hdr_fusion = f / 100.0;
+        }
+        let note = match (&hdr, doc.is_some()) {
+            (Some(r), _) => format!(
+                "This image: {} exposures ({} EV).",
+                r.ev.len(),
+                r.ev.iter()
+                    .map(|e| format!("{e:+.1}"))
+                    .collect::<Vec<_>>()
+                    .join(" / ")
+            ),
+            (None, true) => "This image has a single exposure: fusion does not apply.".into(),
+            (None, false) => {
+                if self.st.hdr_ev > 0.0 {
+                    format!(
+                        "Scans: 3 exposures, \u{b1}{} EV (Scanner Extras). Previews use one exposure.",
+                        self.st.hdr_ev
+                    )
+                } else {
+                    "Turn on HDR Scanning in Scanner Extras to scan 3 exposures.".into()
+                }
+            }
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.add_space(20.0);
+            ui.label(egui::RichText::new(note).small().color(pl.text_dim));
+        });
+        theme::etched(ui);
+
+        theme::label(ui, "Dodge & Burn");
+        let can_paint = on && editable;
+        if !can_paint {
+            self.brush_on = false;
+        }
+        ui.horizontal(|ui| {
+            ui.add_space(20.0);
+            let paint = egui::Button::new(if self.brush_on { "Painting" } else { "Paint" })
+                .selected(self.brush_on)
+                .min_size(Vec2::new(72.0, 20.0));
+            if ui
+                .add_enabled(can_paint, paint)
+                .on_hover_text("Paint on the image window being edited (left drag). Middle or right drag pans; [ and ] change the size; Ctrl+Z undoes a stroke.")
+                .on_disabled_hover_text("Click an image window to edit it, then paint on it.")
+                .clicked()
+            {
+                self.brush_on = !self.brush_on;
+            }
+            ui.add_space(6.0);
+            ui.add_enabled_ui(on, |ui| {
+                ui.radio_value(&mut self.st.brush.dodge, true, "Dodge")
+                    .on_hover_text("Lighten");
+                ui.radio_value(&mut self.st.brush.dodge, false, "Burn")
+                    .on_hover_text("Darken");
+            });
+        });
+        nslider(
+            ui,
+            "Exposure:",
+            &mut self.st.brush.amount,
+            0.1..=3.0,
+            0.1,
+            1,
+            "EV",
+            on,
+        );
+        let mut size = self.st.brush.size * 100.0;
+        if nslider(ui, "Size:", &mut size, 0.5..=50.0, 0.5, 1, "%", on) {
+            self.st.brush.size = size / 100.0;
+        }
+        let mut feather = self.st.brush.feather * 100.0;
+        if nslider(ui, "Feather:", &mut feather, 0.0..=100.0, 5.0, 0, "%", on) {
+            self.st.brush.feather = feather / 100.0;
+        }
+        ui.horizontal(|ui| {
+            ui.add_space(20.0);
+            ui.add_enabled(
+                on,
+                egui::Checkbox::new(&mut self.st.brush.show_mask, "Show painted areas"),
+            );
+        });
+        let n = self.st.proc.local.len();
+        ui.horizontal(|ui| {
+            ui.add_space(20.0);
+            if ui
+                .add_enabled(on && n > 0, egui::Button::new("Undo Stroke"))
+                .clicked()
+            {
+                self.st.proc.local.pop();
+            }
+            if ui
+                .add_enabled(on && n > 0, egui::Button::new("Clear All"))
+                .clicked()
+            {
+                self.st.proc.local.clear();
+            }
+            ui.label(
+                egui::RichText::new(format!("{n} stroke{}", if n == 1 { "" } else { "s" }))
+                    .color(pl.text_dim),
+            );
+        });
+        if hdr.is_some() {
+            ui.horizontal_wrapped(|ui| {
+                ui.add_space(20.0);
+                ui.label(
+                    egui::RichText::new(
+                        "Burning a highlight uses the darker exposure, dodging a shadow the brighter one.",
+                    )
+                    .small()
+                    .color(pl.text_dim),
+                );
+            });
         }
     }
 }

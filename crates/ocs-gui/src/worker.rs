@@ -7,7 +7,7 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
 
 use ocs_core::output::{self, Format};
-use ocs_core::process::{self, ProcessSettings};
+use ocs_core::process::{self, ProcessSettings, RawScan};
 use ocs_core::protocol::{Capabilities, Model};
 use ocs_core::scanner::{Progress, ScanParams, Scanner};
 use ocs_core::sim::SimConfig;
@@ -48,6 +48,8 @@ pub struct ScanJob {
     /// (frame, params) for each frame to scan.
     pub frames: Vec<(u32, ScanParams)>,
     pub passes: u32,
+    /// HDR: EV step of the exposure bracket (0 = a single exposure).
+    pub hdr_ev: f32,
     pub settings: ProcessSettings,
     /// Where to save each frame (same order as `frames`); `None` = keep in memory only
     /// (the image opens in an image window, like Nikon Scan without "Save to disk").
@@ -110,8 +112,9 @@ pub enum Event {
         frame: u32,
         path: Option<PathBuf>,
         image: Box<RawImage>,
-        /// The unprocessed scan (RGB + IR), kept to re-process without rescanning.
-        raw: Box<RawImage>,
+        /// The unprocessed scan (RGB + IR; every exposure of an HDR scan), kept to
+        /// re-process without rescanning.
+        raw: Box<RawScan>,
         raw_path: Option<PathBuf>,
         warnings: Vec<String>,
     },
@@ -286,14 +289,52 @@ fn run(s: &mut Scanner, cmd: Cmd, send: &dyn Fn(Event), cancel: &AtomicBool) -> 
                 send(Event::Status(format!("Performing Scan... (frame {frame})")));
                 send(Event::Log(format!("Scan of frame {frame} started.")));
                 let res = (|| -> anyhow::Result<()> {
-                    let raw = workflow::multi_pass(s, params, job.passes, &mut |pass, p| {
-                        let base = (k as f32 + (pass - 1) as f32 / job.passes.max(1) as f32) / n;
-                        progress_cb(send, cancel, base, span)(p)
-                    })?;
+                    let raw = if job.hdr_ev > 0.0 {
+                        // three exposures, each with its passes
+                        let steps = 3.0 * job.passes.max(1) as f32;
+                        let span = 1.0 / n / steps;
+                        workflow::hdr_bracket(
+                            s,
+                            params,
+                            job.hdr_ev,
+                            job.passes,
+                            &mut |e, pass, p| {
+                                if let Progress::Status("scanning") = p {
+                                    send(Event::Status(format!(
+                                        "Performing Scan... (frame {frame}, exposure {e}/3)"
+                                    )));
+                                }
+                                let i =
+                                    (e - 1) as f32 * job.passes.max(1) as f32 + (pass - 1) as f32;
+                                progress_cb(send, cancel, (k as f32 + i / steps) / n, span)(p)
+                            },
+                        )?
+                    } else {
+                        RawScan::single(workflow::multi_pass(
+                            s,
+                            params,
+                            job.passes,
+                            &mut |pass, p| {
+                                let base =
+                                    (k as f32 + (pass - 1) as f32 / job.passes.max(1) as f32) / n;
+                                progress_cb(send, cancel, base, span)(p)
+                            },
+                        )?)
+                    };
+                    if raw.is_hdr() {
+                        send(Event::Log(format!(
+                            "HDR exposures: {} EV.",
+                            raw.ev
+                                .iter()
+                                .map(|e| format!("{e:+.1}"))
+                                .collect::<Vec<_>>()
+                                .join(" / ")
+                        )));
+                    }
                     send(Event::Status(format!(
                         "Processing Image... (frame {frame})"
                     )));
-                    let (img, rep) = process::process(&raw, &job.settings);
+                    let (img, rep) = process::process_scan(&raw, &job.settings);
                     let mut path = None;
                     let mut raw_path = None;
                     if let Some(save) = &job.save {
@@ -308,7 +349,7 @@ fn run(s: &mut Scanner, cmd: Cmd, send: &dyn Fn(Event), cancel: &AtomicBool) -> 
                         if save.save_raw {
                             let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("scan");
                             let rp = p.with_file_name(format!("{stem}-raw.tif"));
-                            output::save(&raw, &rp, Format::Tiff16, 95)?;
+                            output::save_scan(&raw, &rp)?;
                             raw_path = Some(rp);
                         }
                         output::save(&img, &p, save.format, save.jpeg_quality)?;
@@ -325,9 +366,9 @@ fn run(s: &mut Scanner, cmd: Cmd, send: &dyn Fn(Event), cancel: &AtomicBool) -> 
                         let rp = job.raw_dir.join(raw_cache_name(path.as_deref(), *frame));
                         let saved = std::fs::create_dir_all(&job.raw_dir)
                             .map_err(anyhow::Error::from)
-                            .and_then(|_| Ok(output::save(&raw, &rp, Format::Tiff16, 95)?));
+                            .and_then(|_| Ok(output::save_scan(&raw, &rp)?));
                         match saved {
-                            Ok(()) => {
+                            Ok(_) => {
                                 send(Event::Log(format!(
                                     "Raw scan kept as \"{}\".",
                                     rp.display()

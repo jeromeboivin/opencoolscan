@@ -11,7 +11,7 @@ use std::sync::Arc;
 use eframe::egui::{self, ColorImage, Rect, TextureHandle, TextureOptions, Vec2};
 
 use ocs_core::output::{self, Format};
-use ocs_core::process::{self, DustMode, ProcessSettings};
+use ocs_core::process::{self, DustMode, ProcessSettings, RawScan, Stroke};
 use ocs_core::protocol::{Capabilities, Model};
 use ocs_core::scanner::{AreaMm, AutoExposure, Focus, ScanParams};
 use ocs_core::sim::{FilmKind as SimFilm, SimConfig};
@@ -138,8 +138,9 @@ pub struct Doc {
     /// Physical pixels per image pixel (1.0 = 1:1); 0 = fit to the window.
     pub zoom: f32,
     pub maximized: bool,
-    /// The unprocessed full-resolution scan, kept to re-process without rescanning.
-    pub raw: Option<Arc<RawImage>>,
+    /// The unprocessed full-resolution scan (every exposure of an HDR scan), kept to
+    /// re-process without rescanning.
+    pub raw: Option<Arc<RawScan>>,
     pub raw_path: Option<PathBuf>,
     /// Settings of this image (None = no raw scan: not editable).
     pub edit: Option<docview::EditState>,
@@ -151,6 +152,9 @@ pub struct Doc {
     pub sent: Option<ProcessSettings>,
     pub changed_at: Option<std::time::Instant>,
     pub scroll: Vec2,
+    /// Dodge & burn overlay and what it was drawn for (strokes, rotation, flip).
+    pub mask_tex: Option<TextureHandle>,
+    pub mask_for: Option<(Vec<Stroke>, u8, bool)>,
 }
 
 /// Window the tool palette edits.
@@ -246,6 +250,9 @@ pub struct App {
     pub pick: Option<CurveCmd>,
     pub ice_more: bool,
     pub analog_dirty: bool,
+    /// Dodge & burn brush active on the edited image window, and a stroke in progress.
+    pub brush_on: bool,
+    pub painting: bool,
 
     pub docs: Vec<Doc>,
     pub next_doc: u64,
@@ -350,6 +357,8 @@ impl App {
             pick: None,
             ice_more: false,
             analog_dirty: false,
+            brush_on: false,
+            painting: false,
             docs: vec![],
             next_doc: 1,
             dlg: Dialogs::default(),
@@ -963,8 +972,11 @@ impl App {
         } else {
             Context::Single
         };
-        let settings = self.effective_proc(false);
-        self.pending_scan = Some((self.scan_edit(), settings.clone()));
+        let mut settings = self.effective_proc(false);
+        settings.local.clear(); // brush strokes belong to an image, not to new scans
+        let mut edit = self.scan_edit();
+        edit.proc.local.clear();
+        self.pending_scan = Some((edit, settings.clone()));
         let jobs: Vec<(u32, ScanParams)> = frames
             .iter()
             .enumerate()
@@ -1012,6 +1024,7 @@ impl App {
             Cmd::Scan(Box::new(ScanJob {
                 frames: jobs,
                 passes: self.st.passes,
+                hdr_ev: self.st.hdr_ev,
                 settings,
                 save,
                 stop_on_errors: !batch || self.st.prefs.batch.stop_on_errors,
@@ -1069,23 +1082,37 @@ impl App {
             sent: None,
             changed_at: None,
             scroll: Vec2::ZERO,
+            mask_tex: None,
+            mask_for: None,
         });
     }
 
     /// Open a raw scan (an unprocessed RGB+IR TIFF kept by OpenCoolScan, or saved with
     /// "Also save the raw scan") to process it with the current settings.
     pub fn open_raw(&mut self, path: PathBuf) {
-        match output::load(&path) {
+        // the other exposures of an HDR scan are found beside the file
+        match output::load_scan(&path) {
             Ok(raw) => {
                 let title = path
                     .file_name()
                     .map(|s| s.to_string_lossy().to_string())
                     .unwrap_or_default();
-                let edit = self.scan_edit();
+                if raw.is_hdr() {
+                    self.log.push(format!(
+                        "{title}: HDR scan, exposures {} EV",
+                        raw.ev
+                            .iter()
+                            .map(|e| format!("{e:+.1}"))
+                            .collect::<Vec<_>>()
+                            .join(" / ")
+                    ));
+                }
+                let mut edit = self.scan_edit();
+                edit.proc.local.clear();
                 let settings = docview::effective(&edit, false);
                 // shown at once at low resolution; the renderer replaces it
-                let f = raw.width.max(raw.height).div_ceil(1400).max(1);
-                let (quick, _) = process::process(&raw.downsample(f), &settings);
+                let f = raw.width().max(raw.height()).div_ceil(1400).max(1);
+                let (quick, _) = process::process_scan(&raw.downsample(f), &settings);
                 self.add_doc(title, quick, None);
                 if let Some(d) = self.docs.last_mut() {
                     d.raw = Some(Arc::new(raw));
@@ -1116,7 +1143,7 @@ impl App {
                 if d.full_gen == d.gen && d.sent.as_ref() == Some(&s) && d.img.width > 0 {
                     Some(d.img.clone())
                 } else {
-                    Some(process::process(raw, &s).0)
+                    Some(process::process_scan(raw, &s).0)
                 }
             }
             _ => Some(d.img.clone()),
@@ -1630,6 +1657,23 @@ impl App {
                 self.crop_aspect_dirty = true;
             }
             "theme" => self.st.prefs.dark_theme = arg != "light",
+            "hdr" => self.st.hdr_ev = arg.parse().unwrap_or(0.0),
+            "fusion" => self.st.proc.hdr_fusion = arg.parse().unwrap_or(1.0),
+            "brush" => self.brush_on = arg != "0",
+            "showmask" => self.st.brush.show_mask = arg != "0",
+            // stroke=EV:SIZE:x0:y0:x1:y1... (normalised, unrotated coordinates)
+            "stroke" => {
+                let v: Vec<f32> = arg.split(':').filter_map(|x| x.parse().ok()).collect();
+                if v.len() >= 4 {
+                    self.st.proc.local.push(Stroke {
+                        ev: v[0],
+                        radius: v[1],
+                        feather: self.st.brush.feather,
+                        points: v[2..].chunks_exact(2).map(|p| [p[0], p[1]]).collect(),
+                    });
+                    self.proc_dirty = true;
+                }
+            }
             "quit" => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             other => log::warn!("unknown script step {other}"),
         }
@@ -2109,6 +2153,13 @@ impl App {
         let mut closed: Vec<u64> = vec![];
         let target = self.target;
         let pal = theme::pal();
+        // dodge & burn brush (on the window being edited)
+        let brush = self.st.brush;
+        let brush_on = self.brush_on && matches!(target, Target::Doc(_));
+        let strokes = self.st.proc.local.clone();
+        let (rot, flip) = (self.st.proc.rotate, self.st.proc.flip);
+        let mut paint: Option<(bool, [f32; 2])> = None; // (new stroke, point)
+        let mut painting = self.painting;
         for (k, d) in self.docs.iter_mut().enumerate() {
             if !d.open {
                 continue;
@@ -2124,6 +2175,7 @@ impl App {
                     ),
                     TextureOptions::LINEAR,
                 ));
+                d.tex_gen = d.gen; // shows the image as it is (not "Processing...")
             }
             let tex = d.tex.clone().unwrap();
             let editing = target == Target::Doc(d.id);
@@ -2237,6 +2289,21 @@ impl App {
                         .color(pal.text_dim),
                     );
                     ui.separator();
+                    if let Some(raw) = d.raw.as_ref().filter(|r| r.is_hdr()) {
+                        ui.label(
+                            egui::RichText::new(format!("HDR \u{b1}{:.1} EV", raw.ev_step()))
+                                .color(pal.accent),
+                        )
+                        .on_hover_text(format!(
+                            "{} exposures kept: {} EV",
+                            raw.ev.len(),
+                            raw.ev
+                                .iter()
+                                .map(|e| format!("{e:+.1}"))
+                                .collect::<Vec<_>>()
+                                .join(" / ")
+                        ));
+                    }
                     if d.raw.is_some() {
                         if d.full_gen != d.gen || d.tex_gen != d.gen {
                             ui.spinner();
@@ -2296,7 +2363,82 @@ impl App {
                             egui::Image::from_texture((tex.id(), size))
                                 .sense(egui::Sense::click_and_drag()),
                         );
-                        if r.dragged() {
+                        let brushing = editing && brush_on && d.raw.is_some();
+                        if brushing {
+                            // middle or right drag pans, left drag paints
+                            if r.dragged_by(egui::PointerButton::Middle)
+                                || r.dragged_by(egui::PointerButton::Secondary)
+                            {
+                                d.scroll -= r.drag_delta();
+                            }
+                            let to_src = |p: egui::Pos2| {
+                                let u = ((p.x - r.rect.left()) / r.rect.width()).clamp(0.0, 1.0);
+                                let v = ((p.y - r.rect.top()) / r.rect.height()).clamp(0.0, 1.0);
+                                let (x, y) = disp_to_src(u, v, rot, flip);
+                                [x, y]
+                            };
+                            if let Some(p) = r.interact_pointer_pos() {
+                                if r.drag_started_by(egui::PointerButton::Primary)
+                                    || (r.clicked() && !painting)
+                                {
+                                    let o = ctx.input(|i| i.pointer.press_origin()).unwrap_or(p);
+                                    paint = Some((true, to_src(o)));
+                                    painting = true;
+                                } else if painting && r.dragged_by(egui::PointerButton::Primary) {
+                                    paint = Some((false, to_src(p)));
+                                }
+                            }
+                            if r.drag_stopped() || r.clicked() {
+                                painting = false;
+                            }
+                            // painted areas: shown while painting, or on request
+                            if brush.show_mask || painting {
+                                let key = (strokes.clone(), rot, flip);
+                                if d.mask_for.as_ref() != Some(&key) {
+                                    d.mask_tex = mask_texture(
+                                        ctx,
+                                        d.id,
+                                        &strokes,
+                                        d.raw.as_ref().unwrap(),
+                                        rot,
+                                        flip,
+                                    );
+                                    d.mask_for = Some(key);
+                                }
+                                if let Some(m) = &d.mask_tex {
+                                    ui.painter().image(
+                                        m.id(),
+                                        r.rect,
+                                        Rect::from_min_max(
+                                            egui::pos2(0.0, 0.0),
+                                            egui::pos2(1.0, 1.0),
+                                        ),
+                                        egui::Color32::WHITE,
+                                    );
+                                }
+                            }
+                            if let Some(h) = r.hover_pos() {
+                                let rad = brush.size * r.rect.width().max(r.rect.height());
+                                let p = ui.painter();
+                                let col = if brush.dodge {
+                                    egui::Color32::from_rgb(255, 200, 80)
+                                } else {
+                                    egui::Color32::from_rgb(90, 150, 255)
+                                };
+                                p.circle_stroke(
+                                    h,
+                                    rad,
+                                    egui::Stroke::new(1.5, egui::Color32::BLACK),
+                                );
+                                p.circle_stroke(h, rad, egui::Stroke::new(1.0, col));
+                                p.circle_stroke(
+                                    h,
+                                    rad * (1.0 - brush.feather),
+                                    egui::Stroke::new(1.0, col.gamma_multiply(0.6)),
+                                );
+                                ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+                            }
+                        } else if r.dragged() {
                             d.scroll -= r.drag_delta();
                         }
                     });
@@ -2327,6 +2469,48 @@ impl App {
                 closed.push(d.id);
             }
         }
+        self.painting = painting;
+        if brush_on && !ctx.wants_keyboard_input() {
+            let (undo, smaller, bigger) = ctx.input(|i| {
+                (
+                    i.modifiers.command && i.key_pressed(egui::Key::Z),
+                    i.key_pressed(egui::Key::OpenBracket),
+                    i.key_pressed(egui::Key::CloseBracket),
+                )
+            });
+            if undo && self.st.proc.local.pop().is_some() {
+                self.proc_dirty = true;
+            }
+            if smaller {
+                self.st.brush.size = (self.st.brush.size / 1.25).max(0.005);
+            }
+            if bigger {
+                self.st.brush.size = (self.st.brush.size * 1.25).min(0.5);
+            }
+        }
+        if let Some((new, pt)) = paint {
+            let b = self.st.brush;
+            let local = &mut self.st.proc.local;
+            match (new, local.last_mut()) {
+                (false, Some(s)) => {
+                    // keep points about a tenth of the brush apart
+                    let far = s
+                        .points
+                        .last()
+                        .is_none_or(|l| (l[0] - pt[0]).hypot(l[1] - pt[1]) > s.radius * 0.1);
+                    if far {
+                        s.points.push(pt);
+                    }
+                }
+                _ => local.push(Stroke {
+                    ev: if b.dodge { b.amount } else { -b.amount },
+                    radius: b.size,
+                    feather: b.feather,
+                    points: vec![pt],
+                }),
+            }
+            self.proc_dirty = true;
+        }
         if let Some(t) = activate {
             self.activate(t);
         }
@@ -2340,6 +2524,42 @@ impl App {
         }
         self.docs.retain(|d| d.open);
     }
+}
+
+/// Overlay showing the dodge (warm) and burn (cool) strokes of an image, in its displayed
+/// orientation, at a low resolution.
+fn mask_texture(
+    ctx: &egui::Context,
+    id: u64,
+    strokes: &[Stroke],
+    raw: &RawScan,
+    rot: u8,
+    flip: bool,
+) -> Option<TextureHandle> {
+    let (w0, h0) = (raw.width().max(1), raw.height().max(1));
+    let f = (w0.max(h0) as f32 / 480.0).max(1.0);
+    let (w, h) = (
+        ((w0 as f32 / f).round() as usize).max(1),
+        ((h0 as f32 / f).round() as usize).max(1),
+    );
+    let map = process::local::ev_map(strokes, w, h).unwrap_or_else(|| vec![0.0; w * h]);
+    let mut img = RawImage::new(w as u32, h as u32, 4, 1, 1, 16);
+    for (px, &e) in img.data.chunks_exact_mut(4).zip(&map) {
+        let a = (e.abs() / 1.5).min(1.0) * 0.55;
+        let (r, g, b) = if e >= 0.0 {
+            (255u16, 190, 60)
+        } else {
+            (70, 140, 255)
+        };
+        px.copy_from_slice(&[r * 257, g * 257, b * 257, (a * 65535.0) as u16]);
+    }
+    let img = img.transform(rot, flip);
+    let rgba: Vec<u8> = img.data.iter().map(|&v| (v >> 8) as u8).collect();
+    Some(ctx.load_texture(
+        format!("mask{id}"),
+        ColorImage::from_rgba_unmultiplied([img.width as usize, img.height as usize], &rgba),
+        TextureOptions::LINEAR,
+    ))
 }
 
 fn sep(ui: &mut egui::Ui) {

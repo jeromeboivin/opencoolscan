@@ -307,3 +307,77 @@ fn sideways_slot_shift_is_corrected() {
         );
     }
 }
+
+#[test]
+fn hdr_bracket_merges_fuses_and_round_trips() {
+    use ocs_core::output;
+    use ocs_core::process::{RawScan, Stroke};
+    let mut sc = open(SimConfig {
+        film: FilmKind::Slide,
+        frames: 1,
+        ..Default::default()
+    });
+    let p = ScanParams {
+        dpi: 290,
+        infrared: true,
+        auto_exposure: AutoExposure::Smart,
+        focus: Focus::AutoCentre,
+        ..Default::default()
+    };
+    let mut calls = 0;
+    let scan = ocs_core::workflow::hdr_bracket(&mut sc, &p, 1.5, 1, &mut |_, _, _| {
+        calls += 1;
+        true
+    })
+    .unwrap();
+    assert!(calls > 0);
+    assert_eq!(scan.ev, vec![-1.5, 0.0, 1.5]);
+    assert_eq!(scan.base_index(), 1);
+    let mean = |r: &ocs_core::RawImage| {
+        r.data.iter().map(|&v| v as f64).sum::<f64>() / r.data.len() as f64
+    };
+    let m: Vec<f64> = scan.exposures.iter().map(mean).collect();
+    assert!(m[0] < m[1] && m[1] < m[2], "exposures not ordered: {m:?}");
+
+    let s = ProcessSettings {
+        film: FilmType::Positive,
+        ..Default::default()
+    };
+    let (out, rep) = process::process_scan(&scan, &s);
+    let hdr = rep.hdr.expect("merge report");
+    // the darker exposure got ~1/2.8 of the light (measured from the data)
+    let f = hdr.factors[0][1];
+    assert!((f - 2f32.powf(-1.5)).abs() < 0.08, "ratio {f}");
+    assert_eq!((out.width, out.height), (scan.width(), scan.height()));
+    assert_eq!(out.channels, 3);
+
+    // dodging the whole picture makes it lighter, burning makes it darker
+    let paint = |ev: f32| ProcessSettings {
+        local: vec![Stroke {
+            ev,
+            radius: 1.0,
+            feather: 0.0,
+            points: vec![[0.5, 0.5]],
+        }],
+        ..s.clone()
+    };
+    let light = mean(&process::process_scan(&scan, &paint(1.0)).0);
+    let dark = mean(&process::process_scan(&scan, &paint(-1.0)).0);
+    let plain = mean(&out);
+    assert!(
+        light > plain * 1.1 && dark < plain * 0.9,
+        "{dark} {plain} {light}"
+    );
+
+    // the three originals are kept and found again from any of the files
+    let dir = std::env::temp_dir().join(format!("ocs-hdr-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let files = output::save_scan(&scan, &dir.join("x-raw.tif")).unwrap();
+    assert_eq!(files.len(), 3);
+    let back: RawScan = output::load_scan(&files[2]).unwrap();
+    assert_eq!(back.ev, scan.ev);
+    assert_eq!(back.exposures[1].data, scan.exposures[1].data);
+    let single = output::load_scan(&files[1]).unwrap();
+    assert!(single.is_hdr());
+    std::fs::remove_dir_all(&dir).ok();
+}

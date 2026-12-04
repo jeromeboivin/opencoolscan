@@ -350,6 +350,34 @@ impl Default for GridPrefs {
     }
 }
 
+/// Dodge & burn brush of the "HDR / Dodge & Burn" palette.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BrushSettings {
+    /// Lighten (dodge) rather than darken (burn).
+    pub dodge: bool,
+    /// Exposure change of one stroke, in stops.
+    pub amount: f32,
+    /// Radius, fraction of the image's longer side.
+    pub size: f32,
+    /// Soft edge, fraction of the radius.
+    pub feather: f32,
+    /// Show the painted areas over the image.
+    pub show_mask: bool,
+}
+
+impl Default for BrushSettings {
+    fn default() -> Self {
+        BrushSettings {
+            dodge: true,
+            amount: 1.0,
+            size: 0.06,
+            feather: 0.7,
+            show_mask: false,
+        }
+    }
+}
+
 /// Nikon Scan's "Preferences" dialog.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -402,6 +430,8 @@ pub struct ToolEnables {
     pub post_processing: bool,
     /// "Enable Digital DEE".
     pub dee: bool,
+    /// HDR fusion and dodge & burn strokes (OpenCoolScan).
+    pub local: bool,
 }
 
 impl Default for ToolEnables {
@@ -414,6 +444,7 @@ impl Default for ToolEnables {
             ice: false,
             post_processing: false,
             dee: false,
+            local: true,
         }
     }
 }
@@ -429,6 +460,8 @@ pub struct GuiSettings {
     /// Analog gain in EV: master, red, green, blue.
     pub analog_ev: [f32; 4],
     pub passes: u32,
+    /// HDR scanning: EV step of the exposure bracket (-step, metered, +step); 0 = off.
+    pub hdr_ev: f32,
     pub hw_samples: u8,
     pub hw_negative: bool,
     pub offset_mm: f64,
@@ -441,6 +474,7 @@ pub struct GuiSettings {
     pub proc: ProcessSettings,
     pub enables: ToolEnables,
     pub crop: CropSettings,
+    pub brush: BrushSettings,
     pub prefs: Prefs,
     /// Expanded palettes in the tool chest, by palette index.
     pub expanded: Vec<bool>,
@@ -457,6 +491,7 @@ impl Default for GuiSettings {
             exposure: Exposure::default(),
             analog_ev: [0.0; 4],
             passes: 1,
+            hdr_ev: 0.0,
             hw_samples: 1,
             hw_negative: false,
             offset_mm: 0.0,
@@ -478,6 +513,7 @@ impl Default for GuiSettings {
             },
             enables: ToolEnables::default(),
             crop: CropSettings::default(),
+            brush: BrushSettings::default(),
             prefs: Prefs::default(),
             expanded: vec![],
             user_settings: None,

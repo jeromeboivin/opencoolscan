@@ -99,23 +99,146 @@ pub fn estimate_base(img: &Planes) -> [f32; 3] {
     b
 }
 
-/// Convert raw (non-inverted) negative transmission into a positive, output linear.
-///
-/// `clip` = fraction of pixels clipped at each end (per channel).
-/// `clip_black` / `clip_white` = fraction of picture pixels clipped at each end
-/// (Nikon Scan's LS-40 rendering of B&W negatives ≈ 0.5 % / 1.5 %).
-pub fn invert_negative(
-    img: &mut Planes,
-    base: Option<[f32; 3]>,
-    clip_black: f32,
-    clip_white: f32,
-    bw: bool,
-) {
-    let base = base.unwrap_or_else(|| estimate_base(img));
+/// How a raw negative is turned into a positive: film base and, per channel, the
+/// density range mapped onto black..white. Measured once ([`negative_params`]) and then
+/// applied to any exposure of the same frame ([`apply_negative`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NegativeParams {
+    pub base: [f32; 3],
+    pub lo: [f32; 3],
+    pub range: [f32; 3],
+    pub bw: bool,
+}
+
+/// Film rendering of one frame, measured on a reference exposure.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum FilmRender {
+    /// Positive: linear black/white points (identity when `lo = 0, hi = 1`).
+    Positive {
+        lo: f32,
+        hi: f32,
+    },
+    Negative(NegativeParams),
+}
+
+impl FilmRender {
+    /// Apply to linear transmission in place; output linear positive.
+    pub fn apply(&self, img: &mut Planes) {
+        match self {
+            FilmRender::Positive { lo, hi } => {
+                let nc = img.channels().min(3);
+                for c in 0..nc {
+                    stretch(&mut img.c[c], *lo, *hi);
+                }
+            }
+            FilmRender::Negative(n) => apply_negative(img, n),
+        }
+    }
+
+    /// Render the visible channels of `src` (linear transmission, the film got `gain`
+    /// times the light) straight to display-encoded values (what [`FilmRender::apply`]
+    /// then [`encode_srgb`] give), in one pass. `local` = per-pixel exposure change in
+    /// stops (dodge & burn), applied to the picture's linear light *before* the white
+    /// point clips, so burning brings back what lies beyond white and the hue is kept.
+    pub fn render(&self, src: &Planes, gain: f32, local: Option<&[f32]>) -> Planes {
+        let nc = src.channels().min(3);
+        let (w, h) = (src.width, src.height);
+        let lut = oetf_lut();
+        let mut out = Planes::new(w, h, nc);
+        let ev_at = |i: usize| local.map_or(0.0, |m| m[i]);
+        match self {
+            FilmRender::Positive { lo, hi } => {
+                let r = (hi - lo).max(1e-4);
+                for (c, o) in out.c.iter_mut().enumerate() {
+                    let s = &src.c[c];
+                    o.par_iter_mut().enumerate().for_each(|(i, o)| {
+                        let x = (s[i] * gain - lo) / r;
+                        let e = ev_at(i);
+                        *o = lut.encode(if e != 0.0 { x * e.exp2() } else { x });
+                    });
+                }
+            }
+            FilmRender::Negative(n) => {
+                let eps = 1e-4f32;
+                let lb = n.base.map(|b| b.log10());
+                let opaque_d = (1.0f32 / 0.015).log10() + 0.3;
+                let dens =
+                    |i: usize, c: usize| (lb[c] - (src.c[c][i] * gain).max(eps).log10()).max(0.0);
+                let tone = |d: f32, c: usize, e: f32| {
+                    if d > opaque_d {
+                        return 0.0;
+                    }
+                    let t = (d - n.lo[c]) / n.range[c];
+                    if e == 0.0 {
+                        t.clamp(0.0, 1.0)
+                    } else {
+                        // to linear light (not clipped at white), expose, back
+                        lut.encode(srgb_eotf_unclipped(t.max(0.0)) * e.exp2())
+                    }
+                };
+                if n.bw && nc == 3 {
+                    let d: Vec<f32> = (0..w * h)
+                        .into_par_iter()
+                        .map(|i| (dens(i, 0) + dens(i, 1) + dens(i, 2)) / 3.0)
+                        .collect();
+                    for (c, o) in out.c.iter_mut().enumerate() {
+                        o.par_iter_mut()
+                            .enumerate()
+                            .for_each(|(i, o)| *o = tone(d[i], c, ev_at(i)));
+                    }
+                } else {
+                    for (c, o) in out.c.iter_mut().enumerate() {
+                        o.par_iter_mut()
+                            .enumerate()
+                            .for_each(|(i, o)| *o = tone(dens(i, c), c, ev_at(i)));
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+/// [`srgb_eotf`] without the clip at 1 (values beyond white stay above 1).
+#[inline]
+pub fn srgb_eotf_unclipped(v: f32) -> f32 {
+    if v <= 0.04045 {
+        v / 12.92
+    } else {
+        ((v + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Linearly interpolated table of [`srgb_oetf`] (much faster than `powf`).
+pub struct OetfLut(Vec<f32>);
+
+const LUT_N: usize = 65536;
+
+impl OetfLut {
+    #[inline]
+    pub fn encode(&self, v: f32) -> f32 {
+        let x = v.clamp(0.0, 1.0) * LUT_N as f32;
+        let i = (x as usize).min(LUT_N - 1);
+        let f = x - i as f32;
+        self.0[i] + (self.0[i + 1] - self.0[i]) * f
+    }
+}
+
+pub fn oetf_lut() -> &'static OetfLut {
+    static LUT: std::sync::OnceLock<OetfLut> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| {
+        OetfLut(
+            (0..=LUT_N)
+                .map(|i| srgb_oetf(i as f32 / LUT_N as f32))
+                .collect(),
+        )
+    })
+}
+
+fn densities(img: &Planes, base: &[f32; 3], bw: bool) -> Vec<Vec<f32>> {
     let nc = img.channels().min(3);
     let eps = 1e-4f32;
-    // density per channel
-    let mut dens: Vec<Vec<f32>> = (0..nc)
+    let dens: Vec<Vec<f32>> = (0..nc)
         .map(|c| {
             img.c[c]
                 .par_iter()
@@ -128,24 +251,54 @@ pub fn invert_negative(
             .into_par_iter()
             .map(|i| (dens[0][i] + dens[1][i] + dens[2][i]) / 3.0)
             .collect();
-        dens = vec![l.clone(), l.clone(), l];
+        return vec![l.clone(), l.clone(), l];
     }
+    dens
+}
+
+/// Measure the negative rendering (see [`invert_negative`]).
+pub fn negative_params(
+    img: &Planes,
+    base: Option<[f32; 3]>,
+    clip_black: f32,
+    clip_white: f32,
+    bw: bool,
+) -> NegativeParams {
+    let base = base.unwrap_or_else(|| estimate_base(img));
+    let nc = img.channels().min(3);
+    let dens = densities(img, &base, bw);
     let idx = stat_indices(img.width, img.height);
     // Exclude opaque areas (holder) from statistics: transmission < 1.5% of base.
     let idx: Vec<usize> = idx
         .into_iter()
         .filter(|&i| (0..nc).all(|c| img.c[c][i] > base[c] * 0.015))
         .collect();
+    let mut lo = [0.0f32; 3];
+    let mut range = [1.0f32; 3];
     for c in 0..nc {
         let d = &dens[c];
         let maxd = idx.iter().map(|&i| d[i]).fold(0.0f32, f32::max).max(1e-3);
         let norm: Vec<f32> = idx.iter().map(|&i| d[i] / maxd).collect();
         let q = quantiles(&norm, &[clip_black, 1.0 - clip_white]);
-        let (lo, hi) = (q[0] * maxd, (q[1] * maxd).max(q[0] * maxd + 1e-3));
-        // Density maps to log exposure; positive linear light = 10^(k * (D - hi)).
-        // k chosen so the density range spans ~2.3 stops of print contrast per unit.
-        let range = hi - lo;
-        let opaque_d = (1.0f32 / 0.015).log10();
+        let (l, h) = (q[0] * maxd, (q[1] * maxd).max(q[0] * maxd + 1e-3));
+        lo[c] = l;
+        range[c] = h - l;
+    }
+    NegativeParams {
+        base,
+        lo,
+        range,
+        bw,
+    }
+}
+
+/// Apply a measured negative rendering; output linear positive.
+pub fn apply_negative(img: &mut Planes, n: &NegativeParams) {
+    let nc = img.channels().min(3);
+    let dens = densities(img, &n.base, n.bw);
+    let opaque_d = (1.0f32 / 0.015).log10();
+    for (c, d) in dens.iter().enumerate().take(nc) {
+        let (lo, range) = (n.lo[c], n.range[c]);
         img.c[c]
             .par_iter_mut()
             .zip(d.par_iter())
@@ -164,6 +317,31 @@ pub fn invert_negative(
     }
 }
 
+/// Convert raw (non-inverted) negative transmission into a positive, output linear.
+///
+/// `clip` = fraction of pixels clipped at each end (per channel).
+/// `clip_black` / `clip_white` = fraction of picture pixels clipped at each end
+/// (Nikon Scan's LS-40 rendering of B&W negatives ≈ 0.5 % / 1.5 %).
+/// Density maps to log exposure: the normalised density is the display value.
+pub fn invert_negative(
+    img: &mut Planes,
+    base: Option<[f32; 3]>,
+    clip_black: f32,
+    clip_white: f32,
+    bw: bool,
+) {
+    let n = negative_params(img, base, clip_black, clip_white, bw);
+    apply_negative(img, &n);
+}
+
+/// Black/white points of [`auto_levels`] (luminance based, same for every channel).
+pub fn levels_params(img: &Planes, clip: f32) -> (f32, f32) {
+    let idx = stat_indices(img.width, img.height);
+    let l = img.luma();
+    let q = quantiles(&sample(&l, &idx), &[clip, 1.0 - clip]);
+    (q[0], q[1])
+}
+
 /// Per-channel black/white point stretch on linear data.
 pub fn auto_levels(img: &mut Planes, clip: f32, per_channel: bool) {
     let nc = img.channels().min(3);
@@ -174,10 +352,9 @@ pub fn auto_levels(img: &mut Planes, clip: f32, per_channel: bool) {
             stretch(&mut img.c[c], q[0], q[1]);
         }
     } else {
-        let l = img.luma();
-        let q = quantiles(&sample(&l, &idx), &[clip, 1.0 - clip]);
+        let (lo, hi) = levels_params(img, clip);
         for c in 0..nc {
-            stretch(&mut img.c[c], q[0], q[1]);
+            stretch(&mut img.c[c], lo, hi);
         }
     }
 }
@@ -203,5 +380,49 @@ pub fn to_gray(img: &Planes) -> Planes {
         width: img.width,
         height: img.height,
         c: vec![l],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_pass_render_matches_apply_then_encode() {
+        let (w, h) = (64, 48);
+        let mut src = Planes::new(w, h, 3);
+        for c in 0..3 {
+            src.c[c] = (0..w * h)
+                .map(|i| 0.002 + 0.9 * ((i * (c + 3)) % 97) as f32 / 97.0)
+                .collect();
+        }
+        for bw in [false, true] {
+            for r in [
+                FilmRender::Positive { lo: 0.05, hi: 0.8 },
+                FilmRender::Negative(negative_params(&src, None, 0.005, 0.015, bw)),
+            ] {
+                let mut a = src.clone();
+                r.apply(&mut a);
+                encode_srgb(&mut a);
+                let b = r.render(&src, 1.0, None);
+                for c in 0..3 {
+                    for i in 0..w * h {
+                        assert!((a.c[c][i] - b.c[c][i]).abs() < 2e-4, "{r:?} {c} {i}");
+                    }
+                }
+                // one stop of dodge doubles the linear light and keeps the hue
+                let ev = vec![1.0f32; w * h];
+                let d = r.render(&src, 1.0, Some(&ev));
+                for i in (0..w * h).step_by(7) {
+                    let lin = |p: &Planes, c: usize| srgb_eotf(p.c[c][i]);
+                    let (r0, g0) = (lin(&b, 0), lin(&b, 1));
+                    let (r1, g1) = (lin(&d, 0), lin(&d, 1));
+                    if r1 < 0.98 && g1 < 0.98 && r0 > 0.01 && g0 > 0.01 {
+                        assert!((r1 / r0 - 2.0).abs() < 0.05, "{r:?} {r0} {r1}");
+                        assert!((r1 / g1 - r0 / g0).abs() < 0.05 * r0 / g0, "hue {r:?}");
+                    }
+                }
+            }
+        }
     }
 }

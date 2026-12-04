@@ -175,3 +175,81 @@ pub fn load(path: &Path) -> Result<RawImage> {
         data,
     })
 }
+
+/// File of one exposure of an HDR scan, next to the metered exposure's raw file:
+/// `scan-raw.tif` → `scan-raw-ev-2.0.tif`, `scan-raw-ev+2.0.tif`.
+pub fn bracket_path(base: &Path, ev: f32) -> std::path::PathBuf {
+    if ev == 0.0 {
+        return base.to_path_buf();
+    }
+    let stem = base.file_stem().and_then(|s| s.to_str()).unwrap_or("scan");
+    let ext = base.extension().and_then(|s| s.to_str()).unwrap_or("tif");
+    base.with_file_name(format!("{stem}-ev{ev:+.1}.{ext}"))
+}
+
+/// Save a raw scan (16-bit TIFF): the metered exposure at `base`, the other exposures of
+/// an HDR bracket beside it (see [`bracket_path`]). Returns every file written.
+pub fn save_scan(scan: &crate::process::RawScan, base: &Path) -> Result<Vec<std::path::PathBuf>> {
+    let mut written = vec![];
+    for (img, &ev) in scan.exposures.iter().zip(&scan.ev) {
+        let p = bracket_path(base, ev);
+        save(img, &p, Format::Tiff16, 95)?;
+        written.push(p);
+    }
+    Ok(written)
+}
+
+/// EV of a bracket file name made by [`bracket_path`], and the metered exposure's path.
+fn parse_bracket(path: &Path) -> Option<(std::path::PathBuf, f32)> {
+    let stem = path.file_stem()?.to_str()?;
+    let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("tif");
+    let k = stem.rfind("-ev")?;
+    let ev: f32 = stem[k + 3..].parse().ok()?;
+    if !stem[k + 3..].starts_with(['+', '-']) {
+        return None;
+    }
+    Some((path.with_file_name(format!("{}.{ext}", &stem[..k])), ev))
+}
+
+/// Load a raw scan for reprocessing, with the other exposures of its HDR bracket when
+/// they are beside it (any file of the bracket can be given).
+pub fn load_scan(path: &Path) -> Result<crate::process::RawScan> {
+    let base = match parse_bracket(path) {
+        Some((b, _)) if b.exists() => b,
+        _ => path.to_path_buf(),
+    };
+    let mut v = vec![(0.0f32, load(&base)?)];
+    let stem = base
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_string();
+    if let Some(dir) = base
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .or(Some(Path::new(".")))
+    {
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            let mut others: Vec<(f32, std::path::PathBuf)> = rd
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter_map(|p| {
+                    let (b, ev) = parse_bracket(&p)?;
+                    (b.file_stem()?.to_str()? == stem && ev != 0.0).then_some((ev, p))
+                })
+                .collect();
+            others.sort_by(|a, b| a.0.total_cmp(&b.0));
+            for (ev, p) in others {
+                let img = load(&p)?;
+                if img.width == v[0].1.width && img.height == v[0].1.height {
+                    v.push((ev, img));
+                } else {
+                    log::warn!(
+                        "{}: size differs from the metered exposure, ignored",
+                        p.display()
+                    );
+                }
+            }
+        }
+    }
+    Ok(crate::process::RawScan::bracket(v))
+}

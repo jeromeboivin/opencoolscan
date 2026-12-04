@@ -3,8 +3,8 @@
 
 use crate::error::{Error, Result};
 use crate::image::RawImage;
-use crate::process::{frames, register, FilmType, Planes};
-use crate::scanner::{Focus, Progress, ScanParams, Scanner};
+use crate::process::{frames, register, FilmType, Planes, RawScan};
+use crate::scanner::{AutoExposure, Focus, Progress, ScanParams, Scanner};
 
 /// Preview resolution used by Nikon Scan for the LS-40 is ~ 1/10 of max.
 pub fn preview_params(base: &ScanParams, caps_max: u32) -> ScanParams {
@@ -107,6 +107,37 @@ pub fn multi_pass(
         return Ok(imgs.pop().unwrap());
     }
     Ok(register::average_passes(&imgs, 3))
+}
+
+/// HDR bracket: the metered exposure (with focus and auto exposure as `p` asks), then
+/// the same frame `ev_step` stops darker and brighter, with the focus and the exposure
+/// locked. Each exposure may be multi-pass. `progress` gets the exposure number (1..3)
+/// and the pass number.
+pub fn hdr_bracket(
+    sc: &mut Scanner,
+    p: &ScanParams,
+    ev_step: f32,
+    passes: u32,
+    progress: &mut dyn FnMut(u32, u32, Progress) -> bool,
+) -> Result<RawScan> {
+    let step = ev_step.abs().max(0.1);
+    let base = multi_pass(sc, p, passes, &mut |pass, pr| progress(1, pass, pr))?;
+    // the exposure the scanner actually used (auto exposure resolved, analog gain included)
+    let metered = sc.last_scan_exposure.unwrap_or(p.exposure);
+    let mut out = vec![(0.0f32, base)];
+    for (n, ev) in [(2u32, -step), (3, step)] {
+        let mut e = metered;
+        e.multiplier *= 2f64.powf(ev as f64);
+        let q = ScanParams {
+            exposure: e,
+            auto_exposure: AutoExposure::Off,
+            focus: Focus::Keep,
+            ..p.clone()
+        };
+        let img = multi_pass(sc, &q, passes, &mut |pass, pr| progress(n, pass, pr))?;
+        out.push((ev, img));
+    }
+    Ok(RawScan::bracket(out))
 }
 
 /// Detect picture frames in a raw (non-processed) image.

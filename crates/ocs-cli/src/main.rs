@@ -206,9 +206,14 @@ struct ScanArgs {
     /// Shift the frame position along the film, in mm (+ towards the strip end).
     #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
     offset_mm: f64,
-    /// Also save the unprocessed raw scan (16-bit RGB/RGBI TIFF) next to the output.
+    /// Also save the unprocessed raw scan (16-bit RGB/RGBI TIFF) next to the output
+    /// (with --hdr: the three exposures, `-raw.tif`, `-raw-ev-X.tif`, `-raw-ev+X.tif`).
     #[arg(long)]
     save_raw: bool,
+    /// HDR scan: three exposures (-EV, metered, +EV) fused to keep detail in both the
+    /// shadows and the highlights, e.g. `--hdr 1.5`.
+    #[arg(long)]
+    hdr: Option<f32>,
     /// Write 8-bit output.
     #[arg(long)]
     eight_bit: bool,
@@ -296,6 +301,9 @@ struct ProcArgs {
     /// Keep the infrared channel as a 4th TIFF channel.
     #[arg(long)]
     keep_ir: bool,
+    /// HDR scans: exposure fusion strength (0 = merged exposures rendered plainly, 1 = full).
+    #[arg(long, default_value_t = 1.0)]
+    hdr_fusion: f32,
     /// The input was inverted by the scanner (only for `process`/`split` of hw-negative scans).
     #[arg(long)]
     hw_inverted: bool,
@@ -332,6 +340,7 @@ impl ProcArgs {
             rotate: ((self.rotate / 90) % 4) as u8,
             flip: self.flip,
             keep_ir: self.keep_ir,
+            hdr_fusion: self.hdr_fusion,
             curve: Curve::default(),
             ..Default::default()
         }
@@ -476,6 +485,12 @@ fn report(rep: &process::ProcessReport) {
             sr.scratches, sr.scratch_pixels, sr.spots, sr.spot_pixels
         );
     }
+    if let Some(h) = &rep.hdr {
+        eprintln!(
+            "HDR merge: alignment {:?}, measured exposure ratios {:?}",
+            h.shifts, h.factors
+        );
+    }
     if let Some(b) = rep.film_base {
         eprintln!(
             "film base (transmission): R {:.3} G {:.3} B {:.3}",
@@ -596,16 +611,26 @@ fn cmd_scan(cli: &Cli, a: &ScanArgs) -> Result<()> {
             if wants_ir { " + IR" } else { "" }
         );
         let mut pp = progress_printer(format!("frame {f}"));
-        let raw = workflow::multi_pass(&mut sc, &p, a.passes, &mut |_pass, pr| pp(pr))?;
+        let raw = match a.hdr {
+            Some(ev) => {
+                workflow::hdr_bracket(&mut sc, &p, ev, a.passes, &mut |_n, _pass, pr| pp(pr))?
+            }
+            None => process::RawScan::single(workflow::multi_pass(
+                &mut sc,
+                &p,
+                a.passes,
+                &mut |_pass, pr| pp(pr),
+            )?),
+        };
         let path = out_path(&a.output, f, multi);
         if a.save_raw {
             let rp = path.with_file_name(format!(
                 "{}-raw.tif",
                 path.file_stem().unwrap_or_default().to_string_lossy()
             ));
-            save(&raw, &rp, false)?;
+            output::save_scan(&raw, &rp)?;
         }
-        let (img, rep) = process::process(&raw, &settings);
+        let (img, rep) = process::process_scan(&raw, &settings);
         report(&rep);
         save(&img, &path, a.eight_bit)?;
     }
@@ -825,8 +850,12 @@ fn main() -> Result<()> {
             proc,
             eight_bit,
         } => {
-            let raw = output::load(input)?;
-            let (img, rep) = process::process(&raw, &proc.settings(false));
+            // the other exposures of an HDR scan are picked up from beside the file
+            let raw = output::load_scan(input)?;
+            if raw.is_hdr() {
+                eprintln!("HDR scan: exposures {:?} EV", raw.ev);
+            }
+            let (img, rep) = process::process_scan(&raw, &proc.settings(false));
             report(&rep);
             save(&img, output, *eight_bit)?;
         }

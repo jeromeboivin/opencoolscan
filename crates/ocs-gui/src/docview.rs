@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
 
-use ocs_core::process::{self, DustMode, ProcessSettings};
+use ocs_core::process::{self, DustMode, ProcessSettings, RawScan};
 use ocs_core::RawImage;
 
 use crate::settings::{film_type, FilmKind, GuiSettings, ToolEnables};
@@ -97,6 +97,12 @@ pub fn effective(e: &EditState, natural: bool) -> ProcessSettings {
         if !en.lch {
             s.lch = Default::default();
         }
+        if !en.local {
+            s.local.clear();
+            s.hdr_fusion = 0.0;
+        }
+    } else {
+        s.local.clear();
     }
     if natural {
         s.rotate = base.rotate;
@@ -109,7 +115,7 @@ pub fn effective(e: &EditState, natural: bool) -> ProcessSettings {
 pub struct Job {
     pub doc: u64,
     pub gen: u64,
-    pub raw: Arc<RawImage>,
+    pub raw: Arc<RawScan>,
     pub settings: ProcessSettings,
 }
 
@@ -124,6 +130,41 @@ pub struct Done {
 /// Longest side of the quick proxy rendering.
 const PROXY_SIDE: u32 = 1400;
 
+/// Prepared scans (exposures merged, dust removed, film measured) of the last window
+/// rendered, at proxy and full size: re-rendering after a palette change or a brush
+/// stroke only redoes what follows.
+#[derive(Default)]
+struct PrepCache {
+    entries: Vec<(u64, usize, bool, process::Prepared)>,
+}
+
+impl PrepCache {
+    fn get(&mut self, job: &Job, full: bool, f: u32) -> &process::Prepared {
+        let key = process::PrepareKey::of(&job.settings);
+        let ptr = Arc::as_ptr(&job.raw) as usize;
+        // one window at a time: drop the others' data
+        self.entries.retain(|e| e.0 == job.doc && e.1 == ptr);
+        let i = match self
+            .entries
+            .iter()
+            .position(|e| e.2 == full && e.3.key == key)
+        {
+            Some(i) => i,
+            None => {
+                self.entries.retain(|e| e.2 != full);
+                let prep = if full {
+                    process::prepare(&job.raw, &job.settings)
+                } else {
+                    process::prepare(&job.raw.downsample(f), &job.settings)
+                };
+                self.entries.push((job.doc, ptr, full, prep));
+                self.entries.len() - 1
+            }
+        };
+        &self.entries[i].3
+    }
+}
+
 /// Background renderer: keeps only the latest request per window, renders a proxy, then
 /// the full resolution unless a newer request for that window arrived meanwhile.
 pub fn spawn(rx: Receiver<Job>, tx: Sender<Done>, repaint: impl Fn() + Send + 'static) {
@@ -131,6 +172,7 @@ pub fn spawn(rx: Receiver<Job>, tx: Sender<Done>, repaint: impl Fn() + Send + 's
         .name("render".into())
         .spawn(move || {
             let mut pending: BTreeMap<u64, Job> = BTreeMap::new();
+            let mut cache = PrepCache::default();
             loop {
                 if pending.is_empty() {
                     match rx.recv() {
@@ -149,13 +191,12 @@ pub fn spawn(rx: Receiver<Job>, tx: Sender<Done>, repaint: impl Fn() + Send + 's
                 let job = pending.remove(&doc).unwrap();
                 let f = job
                     .raw
-                    .width
-                    .max(job.raw.height)
+                    .width()
+                    .max(job.raw.height())
                     .div_ceil(PROXY_SIDE)
                     .max(1);
                 if f > 1 {
-                    let small = job.raw.downsample(f);
-                    let (img, _) = process::process(&small, &job.settings);
+                    let (img, _) = process::finish(cache.get(&job, false, f), &job.settings);
                     let _ = tx.send(Done {
                         doc,
                         gen: job.gen,
@@ -172,7 +213,24 @@ pub fn spawn(rx: Receiver<Job>, tx: Sender<Done>, repaint: impl Fn() + Send + 's
                     }
                 }
                 let t0 = std::time::Instant::now();
-                let (img, _) = process::process(&job.raw, &job.settings);
+                // a newer request for this window (the next brush stroke...) interrupts
+                // the full-resolution rendering
+                let newer = std::cell::RefCell::new(Vec::new());
+                let cancel = || {
+                    while let Ok(j) = rx.try_recv() {
+                        newer.borrow_mut().push(j);
+                    }
+                    newer.borrow().iter().any(|j| j.doc == doc)
+                };
+                let done =
+                    process::finish_cancellable(cache.get(&job, true, 1), &job.settings, &cancel);
+                for j in newer.into_inner() {
+                    pending.insert(j.doc, j);
+                }
+                let Some((img, _)) = done else {
+                    log::debug!("image {doc}: full rendering interrupted");
+                    continue;
+                };
                 log::info!(
                     "image {doc}: {}x{} rendered in {:.2?}",
                     img.width,
@@ -223,7 +281,7 @@ mod tests {
         tx.send(Job {
             doc: 7,
             gen: 1,
-            raw: Arc::new(raw),
+            raw: Arc::new(RawScan::single(raw)),
             settings: ProcessSettings::default(),
         })
         .unwrap();

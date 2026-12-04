@@ -137,6 +137,7 @@ impl RawImage {
         if f <= 1 {
             return self.clone();
         }
+        use rayon::prelude::*;
         let w = (self.width / f).max(1);
         let h = (self.height / f).max(1);
         let c = self.channels as usize;
@@ -148,21 +149,33 @@ impl RawImage {
             self.res_y / f,
             self.bits,
         );
-        for y in 0..h {
-            for x in 0..w {
-                for ch in 0..c {
-                    let mut acc = 0u64;
-                    let mut n = 0u64;
-                    for yy in y * f..((y + 1) * f).min(self.height) {
-                        for xx in x * f..((x + 1) * f).min(self.width) {
-                            acc += self.px(xx, yy, ch as u8) as u64;
-                            n += 1;
+        let (sw, sh) = (self.width as usize, self.height as usize);
+        let fu = f as usize;
+        out.data
+            .par_chunks_mut(w as usize * c)
+            .enumerate()
+            .for_each(|(y, row)| {
+                let y0 = y * fu;
+                let y1 = ((y + 1) * fu).min(sh);
+                let mut acc = vec![0u64; c];
+                for x in 0..w as usize {
+                    acc.iter_mut().for_each(|a| *a = 0);
+                    let x0 = x * fu;
+                    let x1 = ((x + 1) * fu).min(sw);
+                    for yy in y0..y1 {
+                        let src = &self.data[(yy * sw + x0) * c..(yy * sw + x1) * c];
+                        for px in src.chunks_exact(c) {
+                            for (a, &v) in acc.iter_mut().zip(px) {
+                                *a += v as u64;
+                            }
                         }
                     }
-                    out.set(x, y, ch as u8, (acc / n.max(1)) as u16);
+                    let n = ((y1 - y0) * (x1 - x0)).max(1) as u64;
+                    for (ch, a) in acc.iter().enumerate() {
+                        row[x * c + ch] = (a / n) as u16;
+                    }
                 }
-            }
-        }
+            });
         out
     }
 

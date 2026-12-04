@@ -4,14 +4,20 @@ pub mod dust;
 pub mod enhance;
 pub mod film;
 pub mod frames;
+pub mod hdr;
+pub mod local;
 pub mod planes;
 pub mod register;
 pub mod scratch;
+
+use rayon::prelude::*;
 
 use crate::image::RawImage;
 pub use dust::{DustParams, DustReport};
 pub use enhance::Curve;
 pub use film::FilmType;
+pub use hdr::RawScan;
+pub use local::Stroke;
 pub use planes::Planes;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
@@ -99,6 +105,11 @@ pub struct ProcessSettings {
     pub flip: bool,
     /// Keep the (cleaned) IR channel as a 4th channel in the output.
     pub keep_ir: bool,
+    /// HDR scans: how much of the exposure fusion is used (0 = the merged exposures
+    /// rendered like a single scan, 1 = full fusion of shadows and highlights).
+    pub hdr_fusion: f32,
+    /// Dodge & burn brush strokes (see [`local`]).
+    pub local: Vec<Stroke>,
 }
 
 impl Default for ProcessSettings {
@@ -133,6 +144,8 @@ impl Default for ProcessSettings {
             rotate: 0,
             flip: false,
             keep_ir: false,
+            hdr_fusion: 1.0,
+            local: vec![],
         }
     }
 }
@@ -142,21 +155,135 @@ pub struct ProcessReport {
     pub dust: Option<DustReport>,
     pub scratches: Option<scratch::ScratchReport>,
     pub film_base: Option<[f32; 3]>,
+    /// Alignment and exposure ratios of an HDR scan.
+    pub hdr: Option<hdr::MergeReport>,
     pub warnings: Vec<String>,
 }
 
 /// Run the full pipeline on a raw scan. Output is 16-bit sRGB (or gray for B&W).
 pub fn process(raw: &RawImage, s: &ProcessSettings) -> (RawImage, ProcessReport) {
-    let mut rep = ProcessReport::default();
-    let mut p = Planes::from_raw(raw);
-    let nc_vis = p.channels().min(3);
+    finish(&prepare_exposures(&[raw], &[0.0], s), s)
+}
 
-    // Back to linear transmission if the scanner inverted.
-    if s.hw_inverted {
-        for c in 0..nc_vis {
-            p.c[c].iter_mut().for_each(|v| *v = 1.0 - *v);
+/// Run the full pipeline on a scan, single exposure or HDR bracket.
+pub fn process_scan(scan: &RawScan, s: &ProcessSettings) -> (RawImage, ProcessReport) {
+    finish(&prepare(scan, s), s)
+}
+
+/// Film rendering measured on the metered exposure (local adjustments excluded, so that
+/// painting never moves the black and white points of the whole picture).
+fn measure_film(
+    reference: &Planes,
+    s: &ProcessSettings,
+    rep: &mut ProcessReport,
+) -> film::FilmRender {
+    match s.film {
+        FilmType::ColorNegative | FilmType::BwNegative => {
+            let base = s
+                .film_base
+                .unwrap_or_else(|| film::estimate_base(reference));
+            rep.film_base = Some(base);
+            film::FilmRender::Negative(film::negative_params(
+                reference,
+                Some(base),
+                s.negative_clip,
+                s.negative_white_clip,
+                s.film == FilmType::BwNegative,
+            ))
+        }
+        FilmType::Positive | FilmType::BwPositive => {
+            if s.auto_levels > 0.0 {
+                let (lo, hi) = film::levels_params(reference, s.auto_levels);
+                film::FilmRender::Positive { lo, hi }
+            } else {
+                film::FilmRender::Positive { lo: 0.0, hi: 1.0 }
+            }
         }
     }
+}
+
+/// The settings [`prepare`] depends on: while they do not change, a [`Prepared`] scan
+/// can be finished again with any other settings (tone, colour, dodge & burn...).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PrepareKey {
+    film: FilmType,
+    hw_inverted: bool,
+    dust: DustMode,
+    dust_on_bw: bool,
+    auto_levels: f32,
+    film_base: Option<[f32; 3]>,
+    negative_clip: f32,
+    negative_white_clip: f32,
+}
+
+impl PrepareKey {
+    pub fn of(s: &ProcessSettings) -> Self {
+        PrepareKey {
+            film: s.film,
+            hw_inverted: s.hw_inverted,
+            dust: s.dust,
+            dust_on_bw: s.dust_on_bw,
+            auto_levels: s.auto_levels,
+            film_base: s.film_base,
+            negative_clip: s.negative_clip,
+            negative_white_clip: s.negative_white_clip,
+        }
+    }
+}
+
+/// A scan made ready for rendering: exposures merged, infrared dust removed, film
+/// rendering measured. Everything after that ([`finish`]) is cheap to redo.
+pub struct Prepared {
+    pub key: PrepareKey,
+    /// Linear transmission (visible channels), in the darkest exposure's scale.
+    planes: Planes,
+    ir: Option<Vec<f32>>,
+    to_base: f32,
+    ev: Vec<f32>,
+    film_render: film::FilmRender,
+    /// HDR: the planes reduced to the fusion weights' pyramid level.
+    small: Option<Planes>,
+    res: (u32, u32),
+    report: ProcessReport,
+}
+
+impl Prepared {
+    pub fn width(&self) -> usize {
+        self.planes.width
+    }
+    pub fn height(&self) -> usize {
+        self.planes.height
+    }
+}
+
+pub fn prepare(scan: &RawScan, s: &ProcessSettings) -> Prepared {
+    let exps: Vec<&RawImage> = scan.exposures.iter().collect();
+    prepare_exposures(&exps, &scan.ev, s)
+}
+
+fn prepare_exposures(exps: &[&RawImage], ev: &[f32], s: &ProcessSettings) -> Prepared {
+    let mut rep = ProcessReport::default();
+    let bi = hdr::base_index(ev);
+    let raw = exps[bi];
+    let to_planes = |r: &RawImage| {
+        let mut p = Planes::from_raw(r);
+        // Back to linear transmission if the scanner inverted.
+        if s.hw_inverted {
+            for c in 0..p.channels().min(3) {
+                p.c[c].iter_mut().for_each(|v| *v = 1.0 - *v);
+            }
+        }
+        p
+    };
+
+    // 0. HDR: merge the exposures into one unclipped transmission map
+    let (mut p, to_base) = if exps.len() > 1 {
+        let m = hdr::merge(exps.iter().map(|r| to_planes(r)).collect(), ev);
+        rep.hdr = Some(m.report);
+        (m.planes, m.to_base)
+    } else {
+        (to_planes(raw), 1.0)
+    };
 
     // 1. infrared dust removal
     if let Some(params) = s.dust.params(raw.res_x) {
@@ -178,36 +305,106 @@ pub fn process(raw: &RawImage, s: &ProcessSettings) -> (RawImage, ProcessReport)
         None
     };
 
-    // 2. film rendering → linear positive
-    match s.film {
-        FilmType::ColorNegative | FilmType::BwNegative => {
-            let base = s.film_base.unwrap_or_else(|| film::estimate_base(&p));
-            rep.film_base = Some(base);
-            film::invert_negative(
-                &mut p,
-                Some(base),
-                s.negative_clip,
-                s.negative_white_clip,
-                s.film == FilmType::BwNegative,
-            );
-        }
-        FilmType::Positive | FilmType::BwPositive => {
-            if s.auto_levels > 0.0 {
-                film::auto_levels(&mut p, s.auto_levels, false);
-            }
-        }
+    // 2. film rendering → positive, display encoded. Every exposure (real or rebuilt
+    //    from the merged data) is rendered with the metered exposure's film rendering.
+    let film_render = if to_base != 1.0 {
+        let mut r = p.clone();
+        r.c.iter_mut()
+            .for_each(|c| c.par_iter_mut().for_each(|v| *v *= to_base));
+        measure_film(&r, s, &mut rep)
+    } else {
+        measure_film(&p, s, &mut rep)
+    };
+    let small = (exps.len() > 1).then(|| hdr::reduce(&p, hdr::weight_level(p.width, p.height)));
+    Prepared {
+        key: PrepareKey::of(s),
+        small,
+        planes: p,
+        ir,
+        to_base,
+        ev: if exps.len() > 1 {
+            ev.to_vec()
+        } else {
+            vec![0.0]
+        },
+        film_render,
+        res: (raw.res_x, raw.res_y),
+        report: rep,
     }
-    film::encode_srgb(&mut p);
+}
 
-    // 3. B&W → single channel
-    if s.film.is_bw() && p.channels() >= 3 {
-        p = film::to_gray(&p);
+/// Render a [`Prepared`] scan with the settings: exposure fusion, dodge & burn, then the
+/// enhancements, rotation and output encoding. `s` should match the preparation's
+/// [`PrepareKey`] (the film settings), the rest may differ.
+pub fn finish(pre: &Prepared, s: &ProcessSettings) -> (RawImage, ProcessReport) {
+    finish_cancellable(pre, s, &|| false).expect("not cancelled")
+}
+
+/// [`finish`] that gives up (`None`) as soon as `cancel` answers true (it is asked
+/// between the expensive steps).
+pub fn finish_cancellable(
+    pre: &Prepared,
+    s: &ProcessSettings,
+    cancel: &dyn Fn() -> bool,
+) -> Option<(RawImage, ProcessReport)> {
+    let mut rep = pre.report.clone();
+    let (p, to_base, ev, film_render) = (&pre.planes, pre.to_base, &pre.ev, &pre.film_render);
+    let (w, h) = (p.width, p.height);
+    let ir = pre.ir.clone();
+    let (res_x, res_y) = pre.res;
+
+    // dodge & burn: exposure change of the picture's light (see `FilmRender::render`)
+    let local = local::ev_map(&s.local, w, h);
+    let bw = s.film.is_bw();
+    let render = |ev_k: f32, with_local: bool| -> Planes {
+        let gain = to_base * 2f32.powf(ev_k);
+        let m = local.as_deref().filter(|_| with_local);
+        let q = film_render.render(p, gain, m);
+        // 3. B&W → single channel
+        if bw && q.channels() >= 3 {
+            film::to_gray(&q)
+        } else {
+            q
+        }
+    };
+    let mut p = if ev.len() > 1 && s.hdr_fusion > 0.0 {
+        // exposure fusion: the weights come from how each exposure looks without the
+        // local adjustments, so dodging and burning are not "corrected" by the fusion
+        let evs = hdr::fusion_evs(ev);
+        let wl = hdr::weight_level(w, h);
+        let small = pre.small.as_ref().filter(|q| q.width < w || wl == 0);
+        let weights: Vec<Vec<f32>> = evs
+            .iter()
+            .map(|&e| {
+                let gain = to_base * 2f32.powf(e);
+                let mut plain = film_render.render(small.unwrap_or(p), gain, None);
+                if bw && plain.channels() >= 3 {
+                    plain = film::to_gray(&plain);
+                }
+                hdr::fusion_weight(&plain, e, s.hdr_fusion)
+            })
+            .collect();
+        // exposures that matter nowhere are not rendered at all
+        let keep = hdr::significant(&weights, 0.004);
+        hdr::fuse(
+            keep.len(),
+            w,
+            h,
+            wl,
+            &|j| (weights[keep[j]].clone(), render(evs[keep[j]], true)),
+            cancel,
+        )?
+    } else {
+        render(0.0, true)
+    };
+
+    if cancel() {
+        return None;
     }
-
     // 4. software scratch / spot removal (on the rendered positive, before grain reduction
     //    and sharpening; scratches run along the film = image Y before rotation)
     if s.unscratch > 0.0 || s.despot {
-        let mut sp = scratch::ScratchParams::for_dpi(raw.res_x, s.unscratch);
+        let mut sp = scratch::ScratchParams::for_dpi(res_x, s.unscratch);
         sp.polarity = s.scratch_polarity;
         if s.unscratch <= 0.0 {
             sp.sensitivity = f32::INFINITY; // spots only
@@ -221,7 +418,7 @@ pub fn process(raw: &RawImage, s: &ProcessSettings) -> (RawImage, ProcessReport)
 
     // 5. enhancements
     enhance::restore_colors(&mut p, s.restore_colors);
-    let grain_sigma = (raw.res_x as f32 / 2900.0 * 2.0).max(1.0);
+    let grain_sigma = (res_x as f32 / 2900.0 * 2.0).max(1.0);
     enhance::reduce_grain(&mut p, s.grain, grain_sigma);
     enhance::shadow_highlight(&mut p, s.shadows, s.highlights);
     enhance::tone(&mut p, s.brightness, s.contrast, s.gamma, &s.curve);
@@ -236,9 +433,9 @@ pub fn process(raw: &RawImage, s: &ProcessSettings) -> (RawImage, ProcessReport)
             p.c.push(ir);
         }
     }
-    let mut out = p.to_raw(raw.res_x, raw.res_y);
+    let mut out = p.to_raw(res_x, res_y);
     if s.rotate % 4 != 0 || s.flip {
         out = out.transform(s.rotate, s.flip);
     }
-    (out, rep)
+    Some((out, rep))
 }

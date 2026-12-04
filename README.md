@@ -30,6 +30,8 @@ SANE `coolscan2`/`coolscan3` backends. It is documented in [docs/PROTOCOL.md](do
 | — (not in Nikon Scan) | ✅ **scratch and spot removal without IR**, which also works on silver B&W film (Digital ICE does not) |
 | Digital ROC / GEM / DEE | ✅ equivalents: colour restoration, grain reduction, shadow/highlight adjustment |
 | Multi-sample scanning | ✅ hardware multi-sampling (LS-50/5000), or several passes registered and averaged (LS-40) |
+| — (not in Nikon Scan) | ✅ **HDR scanning**: three exposures (−x, metered, +x EV), aligned, merged and fused so both the shadows and the highlights keep their detail; the three raw exposures are kept |
+| — (not in Nikon Scan) | ✅ **dodge & burn** with a brush on the scanned image, like a raw developer's adjustment brush; on an HDR scan, burning a highlight uses the darker exposure and dodging a shadow the brighter one |
 | Curves (levels + per-channel), Color Balance, LCH Editor, unsharp mask, rotate/flip, Analog Gain | ✅ |
 | Remembered settings | ✅ GUI: `~/.config/opencoolscan/settings.json` |
 | Output: TIFF 8/16-bit (optionally RGB + IR), PNG, JPEG | ✅ |
@@ -81,7 +83,8 @@ target/release/opencoolscan
 
 The interface follows **Nikon Scan 4**: a scan window with its control area, a tool palette
 (Layout Tools, Information, Crop, Curves, Color Balance, Unsharp Mask, LCH Editor,
-Digital ICE4 Advanced, Analog Gain, Scanner Extras), the Preferences dialog and image
+Digital ICE4 Advanced, Analog Gain, Scanner Extras, plus OpenCoolScan's own HDR / Dodge &
+Burn), the Preferences dialog and image
 windows, in a modern dark or light theme (View → Dark Theme). See
 
 1. Insert the film holder. The scan window opens with the scanner's name in its title bar.
@@ -95,6 +98,27 @@ windows, in a modern dark or light theme (View → Dark Theme). See
    Color Balance, LCH, Unsharp Mask, Digital ICE (dust), ROC/GEM/DEE and Analog Gain.
 5. **Scan**. The image opens in its own window and, with *Save to disk* (Preferences →
    Single Scan / Batch Scan, on by default), is saved using **File → File Saving Options**.
+
+### HDR scanning and dodge & burn
+
+* **Scanner Extras → HDR Scanning** (±1, ±1.5, ±2 or ±3 EV): each frame is scanned three
+  times: the metered exposure (with autofocus and auto exposure), then darker and brighter
+  with the focus and the exposure locked. The exposures are aligned (the scanner may land a
+  pixel off), their real ratios are measured from the data, and they are merged into one
+  low-noise, unclipped scan. It is rendered with exposure fusion: the metered rendering is
+  kept wherever it is fine, and only where it clips or blocks up do the other exposures take
+  over, blended in a Laplacian pyramid so that no seam shows. Previews use one exposure;
+  a scan takes three times as long.
+* The three raw exposures are always kept (`…-raw.tif`, `…-raw-ev-2.0.tif`,
+  `…-raw-ev+2.0.tif`), in the raw cache or next to the image with *Also save the raw
+  scan*. **File → Open Raw Scan** on any of them reopens the whole bracket.
+* Click a scanned image window to edit it, then open the **HDR / Dodge & Burn** palette:
+  *Fusion* sets how strongly shadows and highlights are recovered; **Paint** turns the
+  image window into a canvas: left drag paints (Dodge lightens, Burn darkens, by the
+  chosen number of stops, with the chosen size and feather), middle or right drag pans,
+  `[` and `]` change the size, Ctrl+Z undoes a stroke, *Show painted areas* overlays the
+  strokes. Strokes are kept with the image's settings and applied at full resolution when
+  saving. Dodge & burn also works on single-exposure scans, without the extra range.
 
 ## Command-line examples
 
@@ -112,6 +136,9 @@ ocs unscratch old.tif -o clean.tif --spots --mask mask.png  # clean an existing 
 
 `--save-raw` keeps the unprocessed RGBI scan, so it can be processed again later with
 `ocs process` (different film settings, cleaning or curves) without rescanning.
+`--hdr 2` scans three exposures (−2, 0, +2 EV) and fuses them (`--hdr-fusion` sets the
+strength); with `--save-raw` the three exposures are kept and `ocs process` on the
+`-raw.tif` file picks the other two up again.
 Run `ocs <command> --help` to see every option.
 
 ## Testing without the scanner

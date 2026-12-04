@@ -173,6 +173,9 @@ pub struct Scanner {
     pub focus_position: u32,
     /// Exposure computed by the last auto-exposure run.
     pub last_exposure: Option<Exposure>,
+    /// Exposure (with analog gain) actually used by the last scan: HDR bracketing derives
+    /// the other exposures from the metered one.
+    pub last_scan_exposure: Option<Exposure>,
     reserved: bool,
 }
 
@@ -192,6 +195,7 @@ impl Scanner {
             caps: Capabilities::parse(&[0u8; 0x60]).unwrap(),
             focus_position: 0,
             last_exposure: None,
+            last_scan_exposure: None,
             reserved: false,
         };
         if let Err(e) = s.wait_ready(true) {
@@ -643,6 +647,7 @@ impl Scanner {
         if !progress(Progress::Status("scanning")) {
             return Err(Error::Cancelled);
         }
+        self.last_scan_exposure = Some(exposure);
         self.start(p, &g, ScanKind::Normal, &exposure)?;
         self.read_image(p, &g, progress)
     }
