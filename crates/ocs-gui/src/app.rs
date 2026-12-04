@@ -126,6 +126,57 @@ pub struct Thumb {
     pub dirty: bool,
 }
 
+/// What the "before" side of an image window's before/after comparison shows.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CompareMode {
+    /// The metered exposure alone (an HDR scan as a normal scan), dodge & burn kept.
+    HdrOff,
+    /// The image without its dodge & burn strokes.
+    NoLocal,
+    /// The metered exposure alone, without dodge & burn.
+    Original,
+}
+
+impl CompareMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            CompareMode::HdrOff => "HDR off",
+            CompareMode::NoLocal => "No dodge & burn",
+            CompareMode::Original => "Single scan, no dodge & burn",
+        }
+    }
+}
+
+/// Before/after comparison of an image window: the "before" image is shown left of a
+/// divider dragged across the picture.
+pub struct Compare {
+    pub on: bool,
+    pub mode: CompareMode,
+    /// Divider position, fraction of the displayed width.
+    pub split: f32,
+    pub tex: Option<TextureHandle>,
+    pub gen: u64,
+    pub tex_gen: u64,
+    pub sent: Option<(CompareMode, ProcessSettings)>,
+    /// The metered exposure alone, as a scan of its own (made when first needed).
+    pub single: Option<Arc<RawScan>>,
+}
+
+impl Default for Compare {
+    fn default() -> Self {
+        Compare {
+            on: false,
+            mode: CompareMode::HdrOff,
+            split: 0.5,
+            tex: None,
+            gen: 0,
+            tex_gen: u64::MAX,
+            sent: None,
+            single: None,
+        }
+    }
+}
+
 /// An image window (a scanned or opened image).
 pub struct Doc {
     pub id: u64,
@@ -155,6 +206,7 @@ pub struct Doc {
     /// Dodge & burn overlay and what it was drawn for (strokes, rotation, flip).
     pub mask_tex: Option<TextureHandle>,
     pub mask_for: Option<(Vec<Stroke>, u8, bool)>,
+    pub cmp: Compare,
 }
 
 /// Window the tool palette edits.
@@ -207,6 +259,13 @@ pub struct App {
     pub selected: BTreeSet<u32>,
     pub layout: Option<Vec<DetectedFrame>>,
     pub previews: BTreeMap<u32, RawImage>,
+    /// HDR brackets of the previews scanned with HDR Scanning on (the metered exposure is
+    /// the one in `previews`).
+    pub preview_hdr: BTreeMap<u32, RawScan>,
+    /// Before/after comparison of the preview (HDR off | HDR on) and its divider position.
+    pub preview_compare: bool,
+    pub preview_split: f32,
+    pub preview_before_tex: Option<TextureHandle>,
     /// Part of the frame each preview covers (zoomed previews cover the crop only).
     pub covers: BTreeMap<u32, Crop>,
     /// Cover of the preview being scanned.
@@ -325,6 +384,10 @@ impl App {
             selected: BTreeSet::new(),
             layout: None,
             previews: BTreeMap::new(),
+            preview_hdr: BTreeMap::new(),
+            preview_compare: false,
+            preview_split: 0.5,
+            preview_before_tex: None,
             covers: BTreeMap::new(),
             pending_cover: Crop::FULL,
             preview_tex: None,
@@ -407,6 +470,10 @@ impl App {
             picture_shift: env_u32("OCS_SIM_SHIFT", 0),
             // OCS_SIM_FRAMES=1: slide mount, 0: no holder
             frames: env_u32("OCS_SIM_FRAMES", 6),
+            // OCS_SIM_MAX_EXPOSURE=150000: a scanner that cannot expose any longer
+            max_exposure: std::env::var("OCS_SIM_MAX_EXPOSURE")
+                .ok()
+                .and_then(|v| v.parse().ok()),
             ..Default::default()
         })
     }
@@ -860,7 +927,8 @@ impl App {
         self.progress_open = true;
         self.pending_cover = Crop::FULL;
         self.view = None;
-        self.send("Acquiring preview", Cmd::Preview { params });
+        let hdr_ev = self.st.hdr_ev;
+        self.send("Acquiring preview", Cmd::Preview { params, hdr_ev });
     }
 
     pub fn do_autofocus(&mut self) {
@@ -888,7 +956,8 @@ impl App {
         self.progress_open = true;
         self.pending_cover = Crop::FULL;
         self.view = None;
-        self.send("Auto exposure", Cmd::Preview { params });
+        let hdr_ev = self.st.hdr_ev;
+        self.send("Auto exposure", Cmd::Preview { params, hdr_ev });
     }
 
     pub fn do_eject(&mut self) {
@@ -1084,6 +1153,7 @@ impl App {
             scroll: Vec2::ZERO,
             mask_tex: None,
             mask_for: None,
+            cmp: Compare::default(),
         });
     }
 
@@ -1259,7 +1329,19 @@ impl App {
                 }
                 Event::Status(s) => self.status = s,
                 Event::Progress(p) => self.progress = p,
-                Event::Preview { frame, raw } => {
+                Event::Preview {
+                    frame,
+                    raw,
+                    bracket,
+                } => {
+                    match bracket {
+                        Some(b) => {
+                            self.preview_hdr.insert(frame, *b);
+                        }
+                        None => {
+                            self.preview_hdr.remove(&frame);
+                        }
+                    }
                     self.previews.insert(frame, raw);
                     self.real_previews.insert(frame);
                     self.covers.insert(
@@ -1388,10 +1470,30 @@ impl App {
         };
         let natural = self.tab == PreviewTab::Natural;
         let mut s = self.preview_settings(natural);
+        // an HDR preview (HDR Scanning on, and the bracket of this very preview)
+        let bracket = self
+            .preview_hdr
+            .get(&self.frame)
+            .filter(|b| self.st.hdr_ev > 0.0 && b.base() == raw);
         // the preview shows the whole frame unrotated in scanner orientation, then rotated
-        let (img, _) = process::process(raw, &s);
+        let (img, _) = match bracket {
+            Some(b) => process::process_scan(b, &s),
+            None => process::process(raw, &s),
+        };
         self.histogram = histogram(&img);
         let disp = gamma_adjust(&img, self.st.prefs.preview_gamma);
+        // "before" side of the comparison: the metered exposure alone
+        self.preview_before_tex = (bracket.is_some() && self.preview_compare).then(|| {
+            let before = gamma_adjust(&process::process(raw, &s).0, self.st.prefs.preview_gamma);
+            ctx.load_texture(
+                "preview_before",
+                ColorImage::from_rgba_unmultiplied(
+                    [before.width as usize, before.height as usize],
+                    &before.to_rgba8(),
+                ),
+                TextureOptions::LINEAR,
+            )
+        });
         self.preview_tex = Some(ctx.load_texture(
             "preview",
             ColorImage::from_rgba_unmultiplied(
@@ -1406,7 +1508,10 @@ impl App {
         s.lch = Default::default();
         s.rotate = 0;
         s.flip = false;
-        self.preview_img = Some(process::process(raw, &s).0);
+        self.preview_img = Some(match bracket {
+            Some(b) => process::process_scan(b, &s).0,
+            None => process::process(raw, &s).0,
+        });
     }
 
     /// Auto contrast / eyedropper results applied to the curves (Nikon's Curves palette).
@@ -1515,6 +1620,13 @@ impl App {
             }
             "select" => {
                 self.selected = arg.split(':').filter_map(|f| f.parse().ok()).collect();
+            }
+            "ae" => {
+                self.st.ae = match arg {
+                    "scanner" => AutoExposure::On,
+                    "wb" => AutoExposure::WhiteBalance,
+                    _ => AutoExposure::Smart,
+                }
             }
             "film" => {
                 self.st.film_kind = match arg {
@@ -1657,9 +1769,35 @@ impl App {
                 self.crop_aspect_dirty = true;
             }
             "theme" => self.st.prefs.dark_theme = arg != "light",
-            "hdr" => self.st.hdr_ev = arg.parse().unwrap_or(0.0),
+            "hdr" => {
+                self.st.hdr_ev = arg.parse().unwrap_or(0.0);
+                self.proc_dirty = true;
+            }
             "fusion" => self.st.proc.hdr_fusion = arg.parse().unwrap_or(1.0),
             "brush" => self.brush_on = arg != "0",
+            // pcompare=SPLIT (0..1) or pcompare=off: HDR before/after on the preview
+            "pcompare" => {
+                self.preview_compare = arg != "off";
+                if let Ok(v) = arg.parse::<f32>() {
+                    self.preview_split = v.clamp(0.0, 1.0);
+                }
+                self.proc_dirty = true;
+            }
+            // compare=MODE[:SPLIT] on the last image window (hdr, nolocal, original, off)
+            "compare" => {
+                if let Some(d) = self.docs.last_mut() {
+                    let (m, split) = arg.split_once(':').unwrap_or((arg, ""));
+                    d.cmp.on = m != "off";
+                    d.cmp.mode = match m {
+                        "nolocal" => CompareMode::NoLocal,
+                        "original" => CompareMode::Original,
+                        _ => CompareMode::HdrOff,
+                    };
+                    if let Ok(v) = split.parse::<f32>() {
+                        d.cmp.split = v.clamp(0.0, 1.0);
+                    }
+                }
+            }
             "showmask" => self.st.brush.show_mask = arg != "0",
             // stroke=EV:SIZE:x0:y0:x1:y1... (normalised, unrotated coordinates)
             "stroke" => {
@@ -2092,17 +2230,80 @@ impl App {
             d.gen += 1;
             let _ = self.render_tx.send(docview::Job {
                 doc: d.id,
+                before: false,
                 gen: d.gen,
                 raw: raw.clone(),
                 settings: s.clone(),
             });
             d.sent = Some(s);
         }
+        // "before" images of the windows comparing
+        for d in self.docs.iter_mut().filter(|d| d.open && d.cmp.on) {
+            let (Some(raw), Some(e)) = (&d.raw, &d.edit) else {
+                continue;
+            };
+            let mode = match d.cmp.mode {
+                CompareMode::HdrOff | CompareMode::Original if !raw.is_hdr() => {
+                    CompareMode::NoLocal
+                }
+                m => m,
+            };
+            let mut s = docview::effective(e, false);
+            if mode != CompareMode::HdrOff {
+                s.local.clear();
+            }
+            let key = (mode, s);
+            if d.cmp.sent.as_ref() == Some(&key) {
+                continue;
+            }
+            if d.changed_at.is_some_and(|t| t.elapsed() < debounce) {
+                ctx.request_repaint_after(debounce);
+                continue;
+            }
+            let scan = if mode == CompareMode::NoLocal {
+                raw.clone()
+            } else {
+                d.cmp
+                    .single
+                    .get_or_insert_with(|| Arc::new(RawScan::single(raw.base().clone())))
+                    .clone()
+            };
+            d.cmp.gen += 1;
+            let _ = self.render_tx.send(docview::Job {
+                doc: d.id,
+                before: true,
+                gen: d.cmp.gen,
+                raw: scan,
+                settings: key.1.clone(),
+            });
+            d.cmp.sent = Some(key);
+        }
         let max_side = ctx.input(|i| i.max_texture_side).max(2048) as u32;
         while let Ok(done) = self.render_rx.try_recv() {
             let Some(d) = self.docs.iter_mut().find(|d| d.id == done.doc) else {
                 continue;
             };
+            if done.before {
+                if done.gen == d.cmp.gen {
+                    let f = done
+                        .img
+                        .width
+                        .max(done.img.height)
+                        .div_ceil(max_side)
+                        .max(1);
+                    let shown = done.img.downsample(f);
+                    d.cmp.tex = Some(ctx.load_texture(
+                        format!("before{}", d.id),
+                        ColorImage::from_rgba_unmultiplied(
+                            [shown.width as usize, shown.height as usize],
+                            &shown.to_rgba8(),
+                        ),
+                        TextureOptions::LINEAR,
+                    ));
+                    d.cmp.tex_gen = done.gen;
+                }
+                continue;
+            }
             if done.gen != d.gen {
                 continue; // stale
             }
@@ -2289,6 +2490,35 @@ impl App {
                         .color(pal.text_dim),
                     );
                     ui.separator();
+                    if d.raw.is_some() {
+                        let hdr = d.raw.as_ref().is_some_and(|r| r.is_hdr());
+                        if ui
+                            .selectable_label(d.cmp.on, "Compare")
+                            .on_hover_text("Before / after: drag the divider across the picture")
+                            .clicked()
+                        {
+                            d.cmp.on = !d.cmp.on;
+                            if d.cmp.on && !hdr {
+                                d.cmp.mode = CompareMode::NoLocal;
+                            }
+                        }
+                        if d.cmp.on && hdr {
+                            egui::ComboBox::from_id_salt(("cmp_mode", d.id))
+                                .width(110.0)
+                                .selected_text(d.cmp.mode.label())
+                                .show_ui(ui, |ui| {
+                                    for m in [
+                                        CompareMode::HdrOff,
+                                        CompareMode::NoLocal,
+                                        CompareMode::Original,
+                                    ] {
+                                        ui.selectable_value(&mut d.cmp.mode, m, m.label());
+                                    }
+                                })
+                                .response
+                                .on_hover_text("What the left (\"before\") side shows");
+                        }
+                    }
                     if let Some(raw) = d.raw.as_ref().filter(|r| r.is_hdr()) {
                         ui.label(
                             egui::RichText::new(format!("HDR \u{b1}{:.1} EV", raw.ev_step()))
@@ -2441,6 +2671,9 @@ impl App {
                         } else if r.dragged() {
                             d.scroll -= r.drag_delta();
                         }
+                        if d.cmp.on {
+                            compare_overlay(ui, &r, d);
+                        }
                     });
                 });
                 d.scroll = out.state.offset;
@@ -2523,6 +2756,116 @@ impl App {
             }
         }
         self.docs.retain(|d| d.open);
+    }
+}
+
+/// Before/after comparison over an image window's picture `r`: the "before" image left
+/// of a divider that can be dragged across.
+fn compare_overlay(ui: &mut egui::Ui, r: &egui::Response, d: &mut Doc) {
+    let rect = r.rect;
+    let vis = rect.intersect(ui.clip_rect());
+    if vis.width() <= 0.0 || vis.height() <= 0.0 {
+        return;
+    }
+    let x = rect.left() + d.cmp.split * rect.width();
+    // divider (on top of the picture: it wins over panning and painting)
+    let grip = Rect::from_x_y_ranges(x - 7.0..=x + 7.0, vis.y_range());
+    let gr = ui
+        .interact(
+            grip,
+            ui.id().with(("cmp_divider", d.id)),
+            egui::Sense::drag(),
+        )
+        .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+    if gr.dragged() {
+        if let Some(p) = gr.interact_pointer_pos() {
+            d.cmp.split = ((p.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+        }
+    }
+    let x = rect.left() + d.cmp.split * rect.width();
+    let p = ui.painter();
+    let left = Rect::from_x_y_ranges(rect.left()..=x, rect.y_range());
+    match &d.cmp.tex {
+        Some(t) => {
+            p.image(
+                t.id(),
+                left,
+                Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(d.cmp.split, 1.0)),
+                egui::Color32::WHITE,
+            );
+        }
+        None => {
+            p.rect_filled(
+                left.intersect(vis),
+                0.0,
+                egui::Color32::from_black_alpha(120),
+            );
+        }
+    }
+    let line = if gr.hovered() || gr.dragged() {
+        2.5
+    } else {
+        1.5
+    };
+    p.line_segment(
+        [egui::pos2(x, vis.top()), egui::pos2(x, vis.bottom())],
+        egui::Stroke::new(line + 1.5, egui::Color32::from_black_alpha(140)),
+    );
+    p.line_segment(
+        [egui::pos2(x, vis.top()), egui::pos2(x, vis.bottom())],
+        egui::Stroke::new(line, egui::Color32::WHITE),
+    );
+    let c = egui::pos2(x, vis.center().y);
+    p.circle_filled(c, 13.0, egui::Color32::from_black_alpha(150));
+    p.circle_stroke(c, 13.0, egui::Stroke::new(1.5, egui::Color32::WHITE));
+    for dir in [-1.0f32, 1.0] {
+        let tip = c + Vec2::new(dir * 8.0, 0.0);
+        p.add(egui::Shape::convex_polygon(
+            vec![
+                tip,
+                c + Vec2::new(dir * 3.0, -4.5),
+                c + Vec2::new(dir * 3.0, 4.5),
+            ],
+            egui::Color32::WHITE,
+            egui::Stroke::NONE,
+        ));
+    }
+    // labels
+    let hdr = d.raw.as_ref().is_some_and(|r| r.is_hdr());
+    let mode = if hdr {
+        d.cmp.mode
+    } else {
+        CompareMode::NoLocal
+    };
+    let before = if d.cmp.tex.is_none() || d.cmp.tex_gen != d.cmp.gen {
+        format!("Before: {} (rendering...)", mode.label())
+    } else {
+        format!("Before: {}", mode.label())
+    };
+    let chip = |text: &str, anchor: egui::Pos2, align: egui::Align2| {
+        let galley = p.layout_no_wrap(
+            text.to_string(),
+            egui::FontId::proportional(12.0),
+            egui::Color32::WHITE,
+        );
+        let r = align.anchor_size(anchor, galley.size() + Vec2::new(12.0, 6.0));
+        p.rect_filled(r, 4.0, egui::Color32::from_black_alpha(150));
+        p.galley(r.min + Vec2::new(6.0, 3.0), galley, egui::Color32::WHITE);
+    };
+    let top = vis.top() + 8.0;
+    if x - vis.left() > 60.0 {
+        chip(
+            &before,
+            egui::pos2(vis.left().max(rect.left()) + 8.0, top),
+            egui::Align2::LEFT_TOP,
+        );
+    }
+    if vis.right() - x > 50.0 {
+        chip(
+            "After",
+            egui::pos2(vis.right() - 8.0, top),
+            egui::Align2::RIGHT_TOP,
+        );
     }
 }
 

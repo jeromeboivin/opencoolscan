@@ -178,6 +178,24 @@ pub fn estimate_shift(
         .unwrap_or((0, 0))
 }
 
+/// Alignment and exposure ratios of a bracket, without merging (for reports).
+pub fn measure(scan: &RawScan, hw_inverted: bool) -> MergeReport {
+    let planes = scan
+        .exposures
+        .iter()
+        .map(|r| {
+            let mut p = Planes::from_raw(r);
+            if hw_inverted {
+                for c in 0..p.channels().min(3) {
+                    p.c[c].iter_mut().for_each(|v| *v = 1.0 - *v);
+                }
+            }
+            p
+        })
+        .collect();
+    merge(planes, &scan.ev).report
+}
+
 /// Translate a plane so that `out(x, y) = src(x + dx, y + dy)` (edges repeated).
 pub fn shift_plane(src: &[f32], w: usize, h: usize, dx: i32, dy: i32) -> Vec<f32> {
     if dx == 0 && dy == 0 {
@@ -202,7 +220,10 @@ fn unclipped(v: f32) -> f32 {
 }
 
 /// Measured exposure ratio of `img` to `base` (same channel, aligned), or `nominal`
-/// when there is too little usable data.
+/// when there is too little usable data or the ratio is not consistent across the
+/// picture. The measurement wins over the nominal ratio: the scanner may not give an
+/// exposure what was asked (a dense negative already exposed near the limit), and a
+/// wrong ratio would distort the tones of the merge.
 fn measure_ratio(base: &[f32], img: &[f32], w: usize, h: usize, nominal: f32) -> f32 {
     let mut r: Vec<f32> = samples(w, h, 0, 60_000)
         .into_iter()
@@ -213,16 +234,21 @@ fn measure_ratio(base: &[f32], img: &[f32], w: usize, h: usize, nominal: f32) ->
         .map(|i| img[i] / base[i])
         .collect();
     if r.len() < 500 {
+        log::warn!("HDR: too little data to measure an exposure ratio, using {nominal:.2}");
         return nominal;
     }
-    let mid = r.len() / 2;
-    let m = *r.select_nth_unstable_by(mid, f32::total_cmp).1;
-    // a wildly different ratio means a bad measurement (flat or odd content)
-    if m > nominal * 2.0 || m < nominal * 0.5 {
-        nominal
-    } else {
-        m
+    let n = r.len();
+    let q = |r: &mut Vec<f32>, k: usize| *r.select_nth_unstable_by(k, f32::total_cmp).1;
+    let m = q(&mut r, n / 2);
+    let lo = q(&mut r, n / 4);
+    let hi = q(&mut r, 3 * n / 4);
+    if !(m.is_finite() && m > 0.0) || (hi - lo) / m > 0.3 {
+        log::warn!(
+            "HDR: inconsistent exposure ratio (quartiles {lo:.2} {m:.2} {hi:.2}), using {nominal:.2}"
+        );
+        return nominal;
     }
+    m
 }
 
 /// Merge exposures (linear transmission, hardware inversion already undone) into one
@@ -267,6 +293,15 @@ pub fn merge(mut exps: Vec<Planes>, ev: &[f32]) -> Merged {
         factors[k][..nc].copy_from_slice(&f);
         if nc == 1 {
             factors[k] = [factors[k][0]; 3];
+        }
+    }
+    for (k, f) in factors.iter().enumerate() {
+        let (m, nominal) = ((f[0] + f[1] + f[2]) / 3.0, 2f32.powf(ev[k] - ev[bi]));
+        if k != bi && (m / nominal - 1.0).abs() > 0.15 {
+            log::warn!(
+                "HDR: the {:+.1} EV exposure got {m:.2}x the metered light instead of {nominal:.2}x",
+                ev[k] - ev[bi]
+            );
         }
     }
     report.factors = factors.clone();
@@ -337,16 +372,15 @@ fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
 }
 
 /// Fusion weight of an exposure rendered `ev` stops from the metered one (display
-/// encoded, 0..1): high where it is neither clipped (brightest channel) nor blocked
-/// (luminance), times a preference for exposures close to the metered one, so the
-/// metered rendering is kept wherever it is fine and the others only fill in where it
-/// clips. `strength` (0..1] widens that preference.
-pub fn fusion_weight(p: &Planes, ev: f32, strength: f32) -> Vec<f32> {
+/// encoded, 0..1): high where it is neither blown (brightest channel at white) nor
+/// crushed (luminance at black), times a steep preference for exposures close to the
+/// metered one. So the metered rendering is kept as it is wherever it shows a tone, and
+/// the other exposures only fill in where it clips, the closest one that does not.
+pub fn fusion_weight(p: &Planes, ev: f32) -> Vec<f32> {
     let n = p.len();
     let nc = p.channels().min(3);
-    // strength 1: 1 EV away weighs 1/16 of the metered exposure; weaker = steeper
-    let k = 4.0 + 8.0 * (1.0 - strength.clamp(0.0, 1.0));
-    let prox = (-ev.abs() * k).exp2();
+    // 1 EV away weighs 1/1024 of the metered exposure: only clipping hands over
+    let prox = (-ev.abs() * 10.0).exp2();
     (0..n)
         .into_par_iter()
         .map(|i| {
@@ -356,7 +390,7 @@ pub fn fusion_weight(p: &Planes, ev: f32, strength: f32) -> Vec<f32> {
             } else {
                 (p.c[0][i], p.c[0][i])
             };
-            let well = smoothstep(0.995, 0.88, mx) * smoothstep(0.0, 0.07, l);
+            let well = smoothstep(1.0, 0.965, mx) * smoothstep(0.0, 0.02, l);
             well * prox + 1e-6 * prox
         })
         .collect()
@@ -720,12 +754,7 @@ mod tests {
             w,
             h,
             2,
-            &|k| {
-                (
-                    fusion_weight(&reduce(&imgs[k], 2), ev[k], 1.0),
-                    imgs[k].clone(),
-                )
-            },
+            &|k| (fusion_weight(&reduce(&imgs[k], 2), ev[k]), imgs[k].clone()),
             &|| false,
         )
         .unwrap();
@@ -738,12 +767,7 @@ mod tests {
             w,
             h,
             2,
-            &|k| {
-                (
-                    fusion_weight(&reduce(&imgs[k], 2), ev[k], 1.0),
-                    imgs[k].clone(),
-                )
-            },
+            &|k| (fusion_weight(&reduce(&imgs[k], 2), ev[k]), imgs[k].clone()),
             &|| false,
         )
         .unwrap();

@@ -1231,6 +1231,7 @@ impl App {
                     format!("3 exposures, \u{b1}{ev} EV")
                 }
             };
+            let was = self.st.hdr_ev;
             egui::ComboBox::from_id_salt("hdr_ev")
                 .width(190.0)
                 .selected_text(label(self.st.hdr_ev))
@@ -1239,12 +1240,18 @@ impl App {
                         ui.selectable_value(&mut self.st.hdr_ev, ev, label(ev));
                     }
                 });
+            if self.st.hdr_ev != was {
+                // off: the preview shows the metered exposure at once; another step
+                // needs a new preview (the scan window says so)
+                self.proc_dirty = true;
+            }
         })
         .response
         .on_hover_text(
             "Scan each frame three times: metered, darker and brighter (focus and exposure locked), \
              then fuse them to keep detail in both the shadows and the highlights. \
-             The three raw exposures are kept, for dodge & burn later. Takes three times as long.",
+             The three raw exposures are kept, for dodge & burn later. Previews and scans take three times as long; \
+             \"Compare HDR off / on\" above the preview shows the difference.",
         );
         theme::etched(ui);
         theme::label(ui, "Exposure (OpenCoolScan)");
@@ -1311,7 +1318,7 @@ impl App {
             (None, false) => {
                 if self.st.hdr_ev > 0.0 {
                     format!(
-                        "Scans: 3 exposures, \u{b1}{} EV (Scanner Extras). Previews use one exposure.",
+                        "Previews and scans: 3 exposures, \u{b1}{} EV (Scanner Extras).",
                         self.st.hdr_ev
                     )
                 } else {

@@ -528,7 +528,10 @@ impl App {
                 self.pending_cover = c;
                 self.send(
                     "Acquiring preview",
-                    crate::worker::Cmd::PreviewArea { params },
+                    crate::worker::Cmd::PreviewArea {
+                        params,
+                        hdr_ev: self.st.hdr_ev,
+                    },
                 );
             }
         }
@@ -580,6 +583,80 @@ impl App {
                 } else {
                     "Show the preview without the image enhancements of the tool palette.".into()
                 };
+            }
+        }
+        // HDR before/after comparison of the preview
+        {
+            let step = self.preview_bracket_step();
+            let hdr = self.st.hdr_ev > 0.0 && step.is_some();
+            let r = Rect::from_min_size(
+                Pos2::new(seg.right() + 10.0, seg.top()),
+                Vec2::new(150.0, tab_h),
+            );
+            let resp = ui.interact(r, ui.id().with("preview_compare"), Sense::click());
+            let on = self.preview_compare && hdr;
+            let (fill, text) = if on {
+                (pl.accent, pl.on_accent)
+            } else if !hdr {
+                (pl.surface, pl.disabled)
+            } else if resp.hovered() {
+                (pl.surface2, pl.text)
+            } else {
+                (pl.surface, pl.text_dim)
+            };
+            p.rect_filled(r, 8.0, fill);
+            p.rect_stroke(r, 8.0, Stroke::new(1.0, pl.border), StrokeKind::Inside);
+            p.text(
+                r.center(),
+                Align2::CENTER_CENTER,
+                "Compare HDR off / on",
+                FontId::proportional(12.0),
+                text,
+            );
+            if resp.clicked() && hdr {
+                self.preview_compare = !self.preview_compare;
+                self.proc_dirty = true;
+            }
+            if resp.hovered() {
+                self.help_text = if hdr {
+                    "Compare the preview without HDR (left) and with HDR (right): drag the divider."
+                        .into()
+                } else {
+                    "Turn on HDR Scanning in Scanner Extras, then click Preview to compare without and with HDR.".into()
+                };
+            }
+            // the preview does not match the HDR setting any more: say so (nothing is
+            // rescanned on its own, like Nikon Scan's Analog Gain warning)
+            let stale = self.st.hdr_ev > 0.0
+                && self.real_previews.contains(&self.frame)
+                && step != Some(self.st.hdr_ev);
+            if stale {
+                let text = match step {
+                    Some(s) => format!(
+                        "\u{26a0} HDR \u{b1}{s} \u{2192} \u{b1}{} EV: Preview again",
+                        self.st.hdr_ev
+                    ),
+                    None => "\u{26a0} No HDR in this preview: Preview again".to_string(),
+                };
+                let g = p.layout_no_wrap(text, FontId::proportional(12.0), pl.warning);
+                let nr = Rect::from_min_size(
+                    Pos2::new(r.right() + 10.0, seg.center().y - g.size().y / 2.0),
+                    g.size(),
+                );
+                let nresp = ui.interact(nr, ui.id().with("hdr_stale"), Sense::click());
+                p.galley(nr.min, g, pl.warning);
+                if nresp.hovered() {
+                    p.line_segment(
+                        [nr.left_bottom(), nr.right_bottom()],
+                        Stroke::new(1.0, pl.warning),
+                    );
+                    self.help_text =
+                        "The HDR setting changed since this preview: click to preview again."
+                            .into();
+                }
+                if nresp.clicked() && self.ready() {
+                    self.do_preview();
+                }
             }
         }
         let body = Rect::from_min_max(Pos2::new(rect.left(), rect.top() + tab_h + 8.0), rect.max);
@@ -710,6 +787,11 @@ impl App {
         self.rulers(&p, inner, canvas, Some(shown), frac);
         // interaction
         let resp = ui.interact(shown, ui.id().with("preview_img"), Sense::click_and_drag());
+        if self.preview_compare {
+            if let Some(before) = self.preview_before_tex.clone() {
+                self.preview_divider(ui, &p, shown, uv, &before);
+            }
+        }
         let to_norm = |pt: Pos2| {
             let u = ((pt.x - shown.min.x) / shown.width()).clamp(0.0, 1.0);
             let w = ((pt.y - shown.min.y) / shown.height()).clamp(0.0, 1.0);
@@ -1665,4 +1747,99 @@ pub fn sample(img: &ocs_core::RawImage, x: f32, y: f32, size: u32) -> [f32; 3] {
         }
     }
     acc.map(|a| (a / n.max(1.0) / 65535.0) as f32)
+}
+
+impl App {
+    /// EV step of the HDR bracket of the frame's current preview, if it was scanned so.
+    pub fn preview_bracket_step(&self) -> Option<f32> {
+        self.preview_hdr
+            .get(&self.frame)
+            .zip(self.previews.get(&self.frame))
+            .filter(|(b, r)| b.base() == *r)
+            .map(|(b, _)| b.ev_step())
+    }
+
+    /// HDR before/after on the preview: the single-exposure rendering left of a divider
+    /// dragged across the picture (`shown` on screen, `uv` the part of the texture shown).
+    fn preview_divider(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &egui::Painter,
+        shown: Rect,
+        uv: Rect,
+        before: &egui::TextureHandle,
+    ) {
+        let x = shown.left() + self.preview_split * shown.width();
+        let grip = Rect::from_x_y_ranges(x - 7.0..=x + 7.0, shown.y_range());
+        let gr = ui
+            .interact(grip, ui.id().with("preview_divider"), Sense::drag())
+            .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+        if gr.dragged() {
+            if let Some(pt) = gr.interact_pointer_pos() {
+                self.preview_split = ((pt.x - shown.left()) / shown.width()).clamp(0.0, 1.0);
+            }
+        }
+        if gr.hovered() {
+            self.help_text =
+                "Drag to compare: without HDR on the left, with HDR on the right.".into();
+        }
+        let k = self.preview_split;
+        let x = shown.left() + k * shown.width();
+        p.image(
+            before.id(),
+            Rect::from_x_y_ranges(shown.left()..=x, shown.y_range()),
+            Rect::from_x_y_ranges(uv.left()..=uv.left() + k * uv.width(), uv.y_range()),
+            Color32::WHITE,
+        );
+        let w = if gr.hovered() || gr.dragged() {
+            2.5
+        } else {
+            1.5
+        };
+        let (top, bottom) = (Pos2::new(x, shown.top()), Pos2::new(x, shown.bottom()));
+        p.line_segment(
+            [top, bottom],
+            Stroke::new(w + 1.5, Color32::from_black_alpha(140)),
+        );
+        p.line_segment([top, bottom], Stroke::new(w, Color32::WHITE));
+        let c = Pos2::new(x, shown.center().y);
+        p.circle_filled(c, 13.0, Color32::from_black_alpha(150));
+        p.circle_stroke(c, 13.0, Stroke::new(1.5, Color32::WHITE));
+        for dir in [-1.0f32, 1.0] {
+            let tip = c + Vec2::new(dir * 8.0, 0.0);
+            p.add(egui::Shape::convex_polygon(
+                vec![
+                    tip,
+                    c + Vec2::new(dir * 3.0, -4.5),
+                    c + Vec2::new(dir * 3.0, 4.5),
+                ],
+                Color32::WHITE,
+                Stroke::NONE,
+            ));
+        }
+        let chip = |text: &str, anchor: Pos2, align: Align2| {
+            let g = p.layout_no_wrap(text.to_string(), FontId::proportional(12.0), Color32::WHITE);
+            let r = align.anchor_size(anchor, g.size() + Vec2::new(12.0, 6.0));
+            p.rect_filled(r, 4.0, Color32::from_black_alpha(150));
+            p.galley(r.min + Vec2::new(6.0, 3.0), g, Color32::WHITE);
+        };
+        let top = shown.top() + 8.0;
+        if x - shown.left() > 70.0 {
+            chip(
+                "HDR off",
+                Pos2::new(shown.left() + 8.0, top),
+                Align2::LEFT_TOP,
+            );
+        }
+        if shown.right() - x > 70.0 {
+            chip(
+                &format!(
+                    "HDR \u{b1}{} EV",
+                    self.preview_bracket_step().unwrap_or(0.0)
+                ),
+                Pos2::new(shown.right() - 8.0, top),
+                Align2::RIGHT_TOP,
+            );
+        }
+    }
 }

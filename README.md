@@ -107,8 +107,9 @@ windows, in a modern dark or light theme (View → Dark Theme). See
   pixel off), their real ratios are measured from the data, and they are merged into one
   low-noise, unclipped scan. It is rendered with exposure fusion: the metered rendering is
   kept wherever it is fine, and only where it clips or blocks up do the other exposures take
-  over, blended in a Laplacian pyramid so that no seam shows. Previews use one exposure;
-  a scan takes three times as long.
+  over, blended in a Laplacian pyramid so that no seam shows. Previews and scans take three
+  times as long. **Compare HDR off / on**, next to Processed / Natural, splits the preview:
+  drag the divider to see the picture without HDR on the left and with it on the right.
 * The three raw exposures are always kept (`…-raw.tif`, `…-raw-ev-2.0.tif`,
   `…-raw-ev+2.0.tif`), in the raw cache or next to the image with *Also save the raw
   scan*. **File → Open Raw Scan** on any of them reopens the whole bracket.
@@ -119,6 +120,9 @@ windows, in a modern dark or light theme (View → Dark Theme). See
   `[` and `]` change the size, Ctrl+Z undoes a stroke, *Show painted areas* overlays the
   strokes. Strokes are kept with the image's settings and applied at full resolution when
   saving. Dodge & burn also works on single-exposure scans, without the extra range.
+* **Compare** in the image window's zoom bar shows a before/after split: drag the divider
+  across the picture. On an HDR scan, the "before" side can be *HDR off* (the metered
+  exposure alone, as a normal scan would give), *No dodge & burn*, or both.
 
 ## Command-line examples
 

@@ -42,6 +42,9 @@ pub struct SimConfig {
     /// Report the film adapter's VPD pages in page C1 (as the real scanner does). Nikon Scan
     /// capability the simulator does not model yet.
     pub adapter_pages: bool,
+    /// Longest exposure the lamp/CCD accepts (device units); longer requests are clamped,
+    /// like a scanner that cannot expose a dense negative any longer.
+    pub max_exposure: Option<u32>,
 }
 
 impl Default for SimConfig {
@@ -58,6 +61,7 @@ impl Default for SimConfig {
             slot_overshoot: 0,
             slot_x_jitter: 0,
             adapter_pages: true,
+            max_exposure: None,
         }
     }
 }
@@ -285,7 +289,11 @@ impl SimDevice {
                     let c = w.color as usize;
                     if c < 10 {
                         if c != COLOR_IR as usize {
-                            self.exposure[c] = w.exposure as f64;
+                            let e = match self.cfg.max_exposure {
+                                Some(m) => w.exposure.min(m),
+                                None => w.exposure,
+                            };
+                            self.exposure[c] = e as f64;
                         }
                         self.windows[c] = Some(w);
                     }

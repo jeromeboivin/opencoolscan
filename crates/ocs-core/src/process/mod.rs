@@ -381,19 +381,30 @@ pub fn finish_cancellable(
                 if bw && plain.channels() >= 3 {
                     plain = film::to_gray(&plain);
                 }
-                hdr::fusion_weight(&plain, e, s.hdr_fusion)
+                hdr::fusion_weight(&plain, e)
             })
             .collect();
         // exposures that matter nowhere are not rendered at all
         let keep = hdr::significant(&weights, 0.004);
-        hdr::fuse(
+        let mut fused = hdr::fuse(
             keep.len(),
             w,
             h,
             wl,
             &|j| (weights[keep[j]].clone(), render(evs[keep[j]], true)),
             cancel,
-        )?
+        )?;
+        // partial strength: blend with the metered exposure's rendering
+        if s.hdr_fusion < 1.0 {
+            let base = render(0.0, true);
+            let a = s.hdr_fusion.max(0.0);
+            for (f, b) in fused.c.iter_mut().zip(&base.c) {
+                f.par_iter_mut()
+                    .zip(b.par_iter())
+                    .for_each(|(f, &b)| *f = b + (*f - b) * a);
+            }
+        }
+        fused
     } else {
         render(0.0, true)
     };

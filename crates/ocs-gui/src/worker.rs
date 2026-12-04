@@ -25,12 +25,15 @@ pub enum Cmd {
     Autofocus {
         params: ScanParams,
     },
+    /// `hdr_ev` > 0: also scan the HDR bracket (-ev, metered, +ev).
     Preview {
         params: ScanParams,
+        hdr_ev: f32,
     },
     /// Preview of `params.area` at `params.dpi` (zoomed preview).
     PreviewArea {
         params: ScanParams,
+        hdr_ev: f32,
     },
     /// Low-res scans of the given (label, params) frames.
     Thumbnails {
@@ -96,7 +99,10 @@ pub enum Event {
     Progress(f32),
     Preview {
         frame: u32,
+        /// The metered exposure.
         raw: RawImage,
+        /// Every exposure, when the preview was scanned as an HDR bracket.
+        bracket: Option<Box<RawScan>>,
     },
     Thumb {
         frame: u32,
@@ -208,6 +214,87 @@ fn progress_cb<'a>(
     }
 }
 
+/// Progress Window log line at the start of each exposure of an HDR bracket.
+fn hdr_pass_logger<'a>(send: &'a dyn Fn(Event), step: f32, what: &'a str) -> impl FnMut(u32) + 'a {
+    let mut last = 0;
+    move |e| {
+        if e != last {
+            last = e;
+            let ev = match e {
+                1 => "metered exposure".to_string(),
+                2 => format!("{:+.1} EV, focus and exposure locked", -step),
+                _ => format!("{:+.1} EV, focus and exposure locked", step),
+            };
+            send(Event::Log(format!("{what}: exposure {e}/3 ({ev}).")));
+        }
+    }
+}
+
+/// Progress Window log lines with the light each exposure actually got.
+fn log_hdr_ratios(send: &dyn Fn(Event), rep: &process::hdr::MergeReport, ev: &[f32]) {
+    let mean = |f: &[f32; 3]| (f[0] + f[1] + f[2]) / 3.0;
+    let got: Vec<String> = rep
+        .factors
+        .iter()
+        .map(|f| format!("x{:.2}", mean(f)))
+        .collect();
+    let asked: Vec<String> = ev.iter().map(|e| format!("x{:.2}", e.exp2())).collect();
+    send(Event::Log(format!(
+        "HDR: light measured {} (asked {}), alignment {:?}.",
+        got.join(" / "),
+        asked.join(" / "),
+        rep.shifts
+    )));
+    for (f, e) in rep.factors.iter().zip(ev) {
+        let m = mean(f);
+        if (m / e.exp2() - 1.0).abs() > 0.15 {
+            send(Event::Log(format!(
+                "HDR: the {e:+.1} EV exposure got x{m:.2} the light instead of x{:.2} (scanner limit?); the measured value is used.",
+                e.exp2()
+            )));
+        }
+    }
+}
+
+/// Scan a preview (one exposure, or the HDR bracket) and send it.
+fn preview(
+    s: &mut Scanner,
+    p: ScanParams,
+    hdr_ev: f32,
+    send: &dyn Fn(Event),
+    cancel: &AtomicBool,
+) -> anyhow::Result<()> {
+    let frame = p.frame;
+    if hdr_ev > 0.0 {
+        let mut pass_log = hdr_pass_logger(send, hdr_ev, "HDR preview");
+        let scan = workflow::hdr_bracket(s, &p, hdr_ev, 1, &mut |e, _pass, pr| {
+            pass_log(e);
+            if let Progress::Status("scanning") = pr {
+                send(Event::Status(format!(
+                    "Acquiring preview... (exposure {e}/3)"
+                )));
+            }
+            progress_cb(send, cancel, (e - 1) as f32 / 3.0, 1.0 / 3.0)(pr)
+        })?;
+        log_hdr_ratios(send, &process::hdr::measure(&scan, p.hw_negative), &scan.ev);
+        send(Event::Focus(s.focus_position));
+        send(Event::Preview {
+            frame,
+            raw: scan.base().clone(),
+            bracket: Some(Box::new(scan)),
+        });
+    } else {
+        let raw = workflow::scan_frame(s, &p, &mut progress_cb(send, cancel, 0.0, 1.0))?;
+        send(Event::Focus(s.focus_position));
+        send(Event::Preview {
+            frame,
+            raw,
+            bracket: None,
+        });
+    }
+    Ok(())
+}
+
 fn run(s: &mut Scanner, cmd: Cmd, send: &dyn Fn(Event), cancel: &AtomicBool) -> anyhow::Result<()> {
     match cmd {
         Cmd::Eject => {
@@ -237,18 +324,11 @@ fn run(s: &mut Scanner, cmd: Cmd, send: &dyn Fn(Event), cancel: &AtomicBool) -> 
             };
             send(Event::Focus(pos));
         }
-        Cmd::Preview { params } => {
-            let frame = params.frame;
-            let raw = workflow::preview(s, &params, &mut progress_cb(send, cancel, 0.0, 1.0))?;
-            send(Event::Focus(s.focus_position));
-            send(Event::Preview { frame, raw });
+        Cmd::Preview { params, hdr_ev } => {
+            let p = workflow::preview_params(&params, s.caps.res_x_max);
+            preview(s, p, hdr_ev, send, cancel)?;
         }
-        Cmd::PreviewArea { params } => {
-            let frame = params.frame;
-            let raw = workflow::scan_frame(s, &params, &mut progress_cb(send, cancel, 0.0, 1.0))?;
-            send(Event::Focus(s.focus_position));
-            send(Event::Preview { frame, raw });
-        }
+        Cmd::PreviewArea { params, hdr_ev } => preview(s, params, hdr_ev, send, cancel)?,
         Cmd::Thumbnails { jobs } => {
             let n = jobs.len().max(1);
             let span = 1.0 / n as f32;
@@ -293,12 +373,14 @@ fn run(s: &mut Scanner, cmd: Cmd, send: &dyn Fn(Event), cancel: &AtomicBool) -> 
                         // three exposures, each with its passes
                         let steps = 3.0 * job.passes.max(1) as f32;
                         let span = 1.0 / n / steps;
+                        let mut pass_log = hdr_pass_logger(send, job.hdr_ev, "HDR scan");
                         workflow::hdr_bracket(
                             s,
                             params,
                             job.hdr_ev,
                             job.passes,
                             &mut |e, pass, p| {
+                                pass_log(e);
                                 if let Progress::Status("scanning") = p {
                                     send(Event::Status(format!(
                                         "Performing Scan... (frame {frame}, exposure {e}/3)"
@@ -321,20 +403,13 @@ fn run(s: &mut Scanner, cmd: Cmd, send: &dyn Fn(Event), cancel: &AtomicBool) -> 
                             },
                         )?)
                     };
-                    if raw.is_hdr() {
-                        send(Event::Log(format!(
-                            "HDR exposures: {} EV.",
-                            raw.ev
-                                .iter()
-                                .map(|e| format!("{e:+.1}"))
-                                .collect::<Vec<_>>()
-                                .join(" / ")
-                        )));
-                    }
                     send(Event::Status(format!(
                         "Processing Image... (frame {frame})"
                     )));
                     let (img, rep) = process::process_scan(&raw, &job.settings);
+                    if let Some(h) = &rep.hdr {
+                        log_hdr_ratios(send, h, &raw.ev);
+                    }
                     let mut path = None;
                     let mut raw_path = None;
                     if let Some(save) = &job.save {

@@ -128,6 +128,15 @@ pub fn hdr_bracket(
     for (n, ev) in [(2u32, -step), (3, step)] {
         let mut e = metered;
         e.multiplier *= 2f64.powf(ev as f64);
+        log::info!(
+            "HDR exposure {n}/3 ({ev:+.1} EV): r={:.0} g={:.0} b={:.0} (metered r={:.0} g={:.0} b={:.0})",
+            e.r * e.multiplier * e.gain[0],
+            e.g * e.multiplier * e.gain[1],
+            e.b * e.multiplier * e.gain[2],
+            metered.r * metered.multiplier * metered.gain[0],
+            metered.g * metered.multiplier * metered.gain[1],
+            metered.b * metered.multiplier * metered.gain[2],
+        );
         let q = ScanParams {
             exposure: e,
             auto_exposure: AutoExposure::Off,

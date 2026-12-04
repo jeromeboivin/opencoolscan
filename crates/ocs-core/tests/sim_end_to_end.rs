@@ -381,3 +381,94 @@ fn hdr_bracket_merges_fuses_and_round_trips() {
     assert!(single.is_hdr());
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// A scanner that cannot give the bright exposure all the light asked for (dense
+/// negative, exposure at its limit): the merge must use the ratio it measures, and the
+/// HDR rendering must keep the brightness of the single-exposure one.
+#[test]
+fn hdr_with_a_clamped_exposure_keeps_the_brightness() {
+    let mut sc = open(SimConfig {
+        film: FilmKind::BlackAndWhite,
+        frames: 1,
+        // the metered exposure is ~122700 device units: +1.5 EV is clamped to ~1.2x
+        max_exposure: Some(150_000),
+        ..Default::default()
+    });
+    let p = ScanParams {
+        dpi: 290,
+        bits: 12,
+        auto_exposure: AutoExposure::On,
+        focus: Focus::AutoCentre,
+        ..Default::default()
+    };
+    let scan = ocs_core::workflow::hdr_bracket(&mut sc, &p, 1.5, 1, &mut |_, _, _| true).unwrap();
+    let s = ProcessSettings {
+        film: FilmType::BwNegative,
+        ..Default::default()
+    };
+    let mean = |r: &ocs_core::RawImage| {
+        r.data.iter().map(|&v| v as f64).sum::<f64>() / r.data.len() as f64 / 65535.0
+    };
+    let single = mean(&process::process(scan.base(), &s).0);
+    let (out, rep) = process::process_scan(&scan, &s);
+    let hdr = mean(&out);
+    let f = rep.hdr.unwrap().factors[2][0];
+    assert!(
+        (f - 1.22).abs() < 0.1,
+        "measured ratio of the clamped exposure: {f}"
+    );
+    assert!(
+        (hdr - single).abs() < 0.05,
+        "HDR mean {hdr:.3} vs single exposure {single:.3}"
+    );
+}
+
+/// HDR only changes what the metered exposure clips: every tone the normal rendering
+/// shows well (not blown, not crushed) keeps its value, so the picture keeps its
+/// contrast and brightness.
+#[test]
+fn hdr_keeps_the_tones_that_are_not_clipped() {
+    for (film, kind) in [
+        (FilmKind::BlackAndWhite, FilmType::BwNegative),
+        (FilmKind::ColorNegative, FilmType::ColorNegative),
+        (FilmKind::Slide, FilmType::Positive),
+    ] {
+        let mut sc = open(SimConfig {
+            film,
+            frames: 1,
+            ..Default::default()
+        });
+        let p = ScanParams {
+            dpi: 290,
+            bits: 12,
+            auto_exposure: AutoExposure::On,
+            focus: Focus::AutoCentre,
+            ..Default::default()
+        };
+        let scan =
+            ocs_core::workflow::hdr_bracket(&mut sc, &p, 1.5, 1, &mut |_, _, _| true).unwrap();
+        let s = ProcessSettings {
+            film: kind,
+            ..Default::default()
+        };
+        let single = process::process(scan.base(), &s).0;
+        let hdr = process::process_scan(&scan, &s).0;
+        let mut d: Vec<f64> = single
+            .data
+            .iter()
+            .zip(&hdr.data)
+            .map(|(a, b)| (*a as f64 / 65535.0, *b as f64 / 65535.0))
+            .filter(|(a, _)| *a > 0.05 && *a < 0.95)
+            .map(|(a, b)| (a - b).abs())
+            .collect();
+        d.sort_by(f64::total_cmp);
+        let mean = d.iter().sum::<f64>() / d.len().max(1) as f64;
+        let p95 = d[d.len() * 95 / 100];
+        eprintln!("{kind:?}: unclipped tones change by {mean:.4} on average, p95 {p95:.4}");
+        // (the merge alone moves negatives by ~0.75 %: less noise in the dense areas)
+        assert!(
+            p95 < 0.015,
+            "{kind:?}: unclipped tones changed, p95 {p95:.3}"
+        );
+    }
+}

@@ -114,6 +114,8 @@ pub fn effective(e: &EditState, natural: bool) -> ProcessSettings {
 /// A rendering request for an image window.
 pub struct Job {
     pub doc: u64,
+    /// The "before" image of the window's before/after comparison.
+    pub before: bool,
     pub gen: u64,
     pub raw: Arc<RawScan>,
     pub settings: ProcessSettings,
@@ -122,6 +124,7 @@ pub struct Job {
 /// A rendered image: `full` = full resolution (else the quick proxy).
 pub struct Done {
     pub doc: u64,
+    pub before: bool,
     pub gen: u64,
     pub full: bool,
     pub img: RawImage,
@@ -131,8 +134,8 @@ pub struct Done {
 const PROXY_SIDE: u32 = 1400;
 
 /// Prepared scans (exposures merged, dust removed, film measured) of the last window
-/// rendered, at proxy and full size: re-rendering after a palette change or a brush
-/// stroke only redoes what follows.
+/// rendered, at proxy and full size, for its image and its "before" image:
+/// re-rendering after a palette change or a brush stroke only redoes what follows.
 #[derive(Default)]
 struct PrepCache {
     entries: Vec<(u64, usize, bool, process::Prepared)>,
@@ -143,15 +146,15 @@ impl PrepCache {
         let key = process::PrepareKey::of(&job.settings);
         let ptr = Arc::as_ptr(&job.raw) as usize;
         // one window at a time: drop the others' data
-        self.entries.retain(|e| e.0 == job.doc && e.1 == ptr);
+        self.entries.retain(|e| e.0 == job.doc);
         let i = match self
             .entries
             .iter()
-            .position(|e| e.2 == full && e.3.key == key)
+            .position(|e| e.1 == ptr && e.2 == full && e.3.key == key)
         {
             Some(i) => i,
             None => {
-                self.entries.retain(|e| e.2 != full);
+                self.entries.retain(|e| !(e.1 == ptr && e.2 == full));
                 let prep = if full {
                     process::prepare(&job.raw, &job.settings)
                 } else {
@@ -171,24 +174,25 @@ pub fn spawn(rx: Receiver<Job>, tx: Sender<Done>, repaint: impl Fn() + Send + 's
     std::thread::Builder::new()
         .name("render".into())
         .spawn(move || {
-            let mut pending: BTreeMap<u64, Job> = BTreeMap::new();
+            let mut pending: BTreeMap<(u64, bool), Job> = BTreeMap::new();
             let mut cache = PrepCache::default();
             loop {
                 if pending.is_empty() {
                     match rx.recv() {
                         Ok(j) => {
-                            pending.insert(j.doc, j);
+                            pending.insert((j.doc, j.before), j);
                         }
                         Err(_) => return,
                     }
                 }
                 while let Ok(j) = rx.try_recv() {
-                    pending.insert(j.doc, j);
+                    pending.insert((j.doc, j.before), j);
                 }
-                let Some(doc) = pending.keys().next().copied() else {
+                let Some(key) = pending.keys().next().copied() else {
                     continue;
                 };
-                let job = pending.remove(&doc).unwrap();
+                let job = pending.remove(&key).unwrap();
+                let (doc, before) = key;
                 let f = job
                     .raw
                     .width()
@@ -199,6 +203,7 @@ pub fn spawn(rx: Receiver<Job>, tx: Sender<Done>, repaint: impl Fn() + Send + 's
                     let (img, _) = process::finish(cache.get(&job, false, f), &job.settings);
                     let _ = tx.send(Done {
                         doc,
+                        before,
                         gen: job.gen,
                         full: false,
                         img,
@@ -206,9 +211,9 @@ pub fn spawn(rx: Receiver<Job>, tx: Sender<Done>, repaint: impl Fn() + Send + 's
                     repaint();
                     // a newer request for this window: skip the full rendering
                     while let Ok(j) = rx.try_recv() {
-                        pending.insert(j.doc, j);
+                        pending.insert((j.doc, j.before), j);
                     }
-                    if pending.contains_key(&doc) {
+                    if pending.contains_key(&key) {
                         continue;
                     }
                 }
@@ -220,12 +225,12 @@ pub fn spawn(rx: Receiver<Job>, tx: Sender<Done>, repaint: impl Fn() + Send + 's
                     while let Ok(j) = rx.try_recv() {
                         newer.borrow_mut().push(j);
                     }
-                    newer.borrow().iter().any(|j| j.doc == doc)
+                    newer.borrow().iter().any(|j| (j.doc, j.before) == key)
                 };
                 let done =
                     process::finish_cancellable(cache.get(&job, true, 1), &job.settings, &cancel);
                 for j in newer.into_inner() {
-                    pending.insert(j.doc, j);
+                    pending.insert((j.doc, j.before), j);
                 }
                 let Some((img, _)) = done else {
                     log::debug!("image {doc}: full rendering interrupted");
@@ -239,6 +244,7 @@ pub fn spawn(rx: Receiver<Job>, tx: Sender<Done>, repaint: impl Fn() + Send + 's
                 );
                 let _ = tx.send(Done {
                     doc,
+                    before,
                     gen: job.gen,
                     full: true,
                     img,
@@ -280,6 +286,7 @@ mod tests {
         raw.data.iter_mut().for_each(|v| *v = 30000);
         tx.send(Job {
             doc: 7,
+            before: false,
             gen: 1,
             raw: Arc::new(RawScan::single(raw)),
             settings: ProcessSettings::default(),
