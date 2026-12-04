@@ -946,12 +946,39 @@ pub fn label(ui: &mut Ui, text: &str) -> Response {
     ui.label(egui::RichText::new(text).color(pal().text_dim))
 }
 
+/// What the user did in a window's title bar.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TitleAction {
+    None,
+    Close,
+    /// Maximize button or double-click on the title: toggle maximized / restored.
+    ToggleMaximize,
+}
+
 /// Window header drawn at the top of a window created with `title_bar(false)`: title on
 /// the left, close button on the right, hairline below. Dragging it moves the window.
 /// Returns true when the close button was clicked.
 pub fn title_bar(ui: &mut Ui, title: &str, closable: bool) -> bool {
+    title_bar_ex(ui, title, closable, None) == TitleAction::Close
+}
+
+/// Title bar with an optional maximize / restore button (`maximized` = Some(state)).
+pub fn title_bar_ex(
+    ui: &mut Ui,
+    title: &str,
+    closable: bool,
+    maximized: Option<bool>,
+) -> TitleAction {
     let w = ui.available_width();
-    let (r, _) = ui.allocate_exact_size(Vec2::new(w, 26.0), Sense::hover());
+    // click-only: a drag on the title still moves the window, a double-click maximizes
+    let (r, resp) = ui.allocate_exact_size(
+        Vec2::new(w, 26.0),
+        if maximized.is_some() {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
     let pl = pal();
     let p = ui.painter();
     p.text(
@@ -968,31 +995,75 @@ pub fn title_bar(ui: &mut Ui, title: &str, closable: bool) -> bool {
         Stroke::new(1.0, pl.border),
     );
     ui.add_space(4.0);
-    if !closable {
-        return false;
-    }
-    let b = Rect::from_center_size(
-        Pos2::new(r.right() - 11.0, r.center().y - 1.0),
-        Vec2::new(24.0, 22.0),
-    );
-    let resp = ui.interact(b, ui.id().with(("close", title)), Sense::click());
-    let p = ui.painter();
-    if resp.hovered() {
-        p.rect_filled(b, RADIUS, pl.danger);
-    }
-    let c = b.center();
-    let col = if resp.hovered() {
-        Color32::WHITE
+    let mut action = if resp.double_clicked() {
+        TitleAction::ToggleMaximize
     } else {
-        pl.text_dim
+        TitleAction::None
     };
-    p.line_segment(
-        [c + Vec2::new(-4.0, -4.0), c + Vec2::new(4.0, 4.0)],
-        Stroke::new(1.5, col),
-    );
-    p.line_segment(
-        [c + Vec2::new(-4.0, 4.0), c + Vec2::new(4.0, -4.0)],
-        Stroke::new(1.5, col),
-    );
-    resp.clicked()
+    let mut right = r.right();
+    if closable {
+        let b = Rect::from_center_size(
+            Pos2::new(right - 11.0, r.center().y - 1.0),
+            Vec2::new(24.0, 22.0),
+        );
+        let resp = ui.interact(b, ui.id().with(("close", title)), Sense::click());
+        let p = ui.painter();
+        if resp.hovered() {
+            p.rect_filled(b, RADIUS, pl.danger);
+        }
+        let c = b.center();
+        let col = if resp.hovered() {
+            Color32::WHITE
+        } else {
+            pl.text_dim
+        };
+        p.line_segment(
+            [c + Vec2::new(-4.0, -4.0), c + Vec2::new(4.0, 4.0)],
+            Stroke::new(1.5, col),
+        );
+        p.line_segment(
+            [c + Vec2::new(-4.0, 4.0), c + Vec2::new(4.0, -4.0)],
+            Stroke::new(1.5, col),
+        );
+        if resp.clicked() {
+            action = TitleAction::Close;
+        }
+        right = b.left() - 2.0;
+    }
+    if let Some(max) = maximized {
+        let b = Rect::from_center_size(
+            Pos2::new(right - 12.0, r.center().y - 1.0),
+            Vec2::new(24.0, 22.0),
+        );
+        let resp = ui.interact(b, ui.id().with(("maximize", title)), Sense::click());
+        let p = ui.painter();
+        if resp.hovered() {
+            p.rect_filled(b, RADIUS, pl.surface2);
+        }
+        let c = b.center();
+        let st = Stroke::new(1.3, if resp.hovered() { pl.text } else { pl.text_dim });
+        if max {
+            // restore: two overlapping squares
+            p.rect_stroke(
+                Rect::from_center_size(c + Vec2::new(-1.5, 1.5), Vec2::splat(7.0)),
+                1.0,
+                st,
+                StrokeKind::Middle,
+            );
+            p.line_segment([c + Vec2::new(-1.0, -4.5), c + Vec2::new(4.5, -4.5)], st);
+            p.line_segment([c + Vec2::new(4.5, -4.5), c + Vec2::new(4.5, 1.0)], st);
+        } else {
+            p.rect_stroke(
+                Rect::from_center_size(c, Vec2::splat(9.0)),
+                1.5,
+                st,
+                StrokeKind::Middle,
+            );
+        }
+        let resp = resp.on_hover_text(if max { "Restore" } else { "Maximize" });
+        if resp.clicked() {
+            action = TitleAction::ToggleMaximize;
+        }
+    }
+    action
 }

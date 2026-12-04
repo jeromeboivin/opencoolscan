@@ -2,8 +2,10 @@
 //! user interface modelled on Nikon Scan 4 (scan window, tool palette, preferences).
 
 mod app;
+mod crop;
 mod curves;
 mod dialogs;
+mod docview;
 mod palettes;
 mod prefs;
 mod scan_window;

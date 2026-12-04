@@ -17,6 +17,9 @@ pub enum Cmd {
     Connect {
         sim: Option<SimConfig>,
     },
+    /// Re-read the holder information (page C1) while idle. Silent: no status, no
+    /// error, no Idle event; answers with `Event::Holder` only.
+    Poll,
     Eject,
     Load,
     Autofocus {
@@ -51,6 +54,26 @@ pub struct ScanJob {
     pub save: Option<SaveSpec>,
     /// Stop at the first frame that fails (batch scans).
     pub stop_on_errors: bool,
+    /// Folder of the session raw cache.
+    pub raw_dir: PathBuf,
+}
+
+/// Every raw scan is also written to the session raw cache, unless it is saved next to
+/// the output file.
+pub fn raw_cache_name(save_path: Option<&std::path::Path>, frame: u32) -> String {
+    match save_path
+        .and_then(|p| p.file_stem())
+        .and_then(|s| s.to_str())
+    {
+        Some(stem) => format!("{stem}-raw.tif"),
+        None => {
+            let t = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            format!("scan-{t}-frame{frame}-raw.tif")
+        }
+    }
 }
 
 pub struct SaveSpec {
@@ -77,18 +100,25 @@ pub enum Event {
         frame: u32,
         raw: RawImage,
     },
+    /// Pictures detected on the strip, and the low-resolution overview of the whole holder
+    /// (vignettes are cut from it).
     Strip {
         frames: Vec<workflow::DetectedFrame>,
-        thumbs: Vec<RawImage>,
+        overview: Box<RawImage>,
     },
     Scanned {
         frame: u32,
         path: Option<PathBuf>,
         image: Box<RawImage>,
+        /// The unprocessed scan (RGB + IR), kept to re-process without rescanning.
+        raw: Box<RawImage>,
+        raw_path: Option<PathBuf>,
         warnings: Vec<String>,
     },
     /// One line for the progress window's log.
     Log(String),
+    /// Result of a `Cmd::Poll`: current capabilities (frames = holder capacity, 0 = no holder).
+    Holder(Capabilities),
     Focus(u32),
     Error(String),
     Idle,
@@ -109,6 +139,15 @@ pub fn spawn(
                 repaint();
             };
             while let Ok(cmd) = rx.recv() {
+                if let Cmd::Poll = cmd {
+                    if let Some(s) = sc.as_mut() {
+                        if s.refresh_capabilities().is_ok() {
+                            let _ = tx.send(Event::Holder(s.caps.clone()));
+                            repaint();
+                        }
+                    }
+                    continue;
+                }
                 cancel.store(false, Ordering::SeqCst);
                 let res: anyhow::Result<()> = (|| {
                     match cmd {
@@ -235,26 +274,9 @@ fn run(s: &mut Scanner, cmd: Cmd, send: &dyn Fn(Event), cancel: &AtomicBool) -> 
                 }
                 !cancel.load(Ordering::SeqCst)
             })?;
-            // thumbnails cut from the overview
-            let k = layout.overview.res_y as f64 / 25.4;
-            let thumbs = layout
-                .frames
-                .iter()
-                .map(|f| {
-                    let y0 = (f.y0_mm * k) as u32;
-                    let y1 = ((f.y1_mm * k) as u32).min(layout.overview.height);
-                    layout
-                        .overview
-                        .crop(0, y0, layout.overview.width, y1.saturating_sub(y0).max(1))
-                })
-                .collect();
-            send(Event::Status(format!(
-                "{} picture(s) found on the strip",
-                layout.frames.len()
-            )));
             send(Event::Strip {
                 frames: layout.frames,
-                thumbs,
+                overview: Box::new(layout.overview),
             });
         }
         Cmd::Scan(job) => {
@@ -273,6 +295,7 @@ fn run(s: &mut Scanner, cmd: Cmd, send: &dyn Fn(Event), cancel: &AtomicBool) -> 
                     )));
                     let (img, rep) = process::process(&raw, &job.settings);
                     let mut path = None;
+                    let mut raw_path = None;
                     if let Some(save) = &job.save {
                         let p = save
                             .paths
@@ -284,12 +307,9 @@ fn run(s: &mut Scanner, cmd: Cmd, send: &dyn Fn(Event), cancel: &AtomicBool) -> 
                         }
                         if save.save_raw {
                             let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("scan");
-                            output::save(
-                                &raw,
-                                &p.with_file_name(format!("{stem}-raw.tif")),
-                                Format::Tiff16,
-                                95,
-                            )?;
+                            let rp = p.with_file_name(format!("{stem}-raw.tif"));
+                            output::save(&raw, &rp, Format::Tiff16, 95)?;
+                            raw_path = Some(rp);
                         }
                         output::save(&img, &p, save.format, save.jpeg_quality)?;
                         send(Event::Log(format!(
@@ -300,10 +320,31 @@ fn run(s: &mut Scanner, cmd: Cmd, send: &dyn Fn(Event), cancel: &AtomicBool) -> 
                     } else {
                         send(Event::Log("The image was not saved to a file.".into()));
                     }
+                    // always keep the unprocessed scan, to re-process it without rescanning
+                    if raw_path.is_none() {
+                        let rp = job.raw_dir.join(raw_cache_name(path.as_deref(), *frame));
+                        let saved = std::fs::create_dir_all(&job.raw_dir)
+                            .map_err(anyhow::Error::from)
+                            .and_then(|_| Ok(output::save(&raw, &rp, Format::Tiff16, 95)?));
+                        match saved {
+                            Ok(()) => {
+                                send(Event::Log(format!(
+                                    "Raw scan kept as \"{}\".",
+                                    rp.display()
+                                )));
+                                raw_path = Some(rp);
+                            }
+                            Err(e) => {
+                                send(Event::Log(format!("Could not keep the raw scan: {e:#}")))
+                            }
+                        }
+                    }
                     send(Event::Scanned {
                         frame: *frame,
                         path,
                         image: Box::new(img),
+                        raw: Box::new(raw),
+                        raw_path,
                         warnings: rep.warnings,
                     });
                     Ok(())
@@ -319,7 +360,7 @@ fn run(s: &mut Scanner, cmd: Cmd, send: &dyn Fn(Event), cancel: &AtomicBool) -> 
             }
             send(Event::Status("Ready.".into()));
         }
-        Cmd::Connect { .. } => unreachable!(),
+        Cmd::Connect { .. } | Cmd::Poll => unreachable!(),
     }
     Ok(())
 }

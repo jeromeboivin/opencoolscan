@@ -70,6 +70,66 @@ impl Unit {
     }
 }
 
+/// Aspect ratio imposed on the crop marquee.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum Aspect {
+    #[default]
+    Free,
+    /// The proportions of the frame.
+    Original,
+    R3x2,
+    R4x3,
+    R5x4,
+    R7x5,
+    R1x1,
+    R16x9,
+    Custom,
+}
+
+impl Aspect {
+    pub const ALL: [Aspect; 9] = [
+        Aspect::Free,
+        Aspect::Original,
+        Aspect::R3x2,
+        Aspect::R4x3,
+        Aspect::R5x4,
+        Aspect::R7x5,
+        Aspect::R1x1,
+        Aspect::R16x9,
+        Aspect::Custom,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            Aspect::Free => "Free",
+            Aspect::Original => "Original",
+            Aspect::R3x2 => "3:2",
+            Aspect::R4x3 => "4:3",
+            Aspect::R5x4 => "5:4",
+            Aspect::R7x5 => "7:5",
+            Aspect::R1x1 => "1:1",
+            Aspect::R16x9 => "16:9",
+            Aspect::Custom => "Custom",
+        }
+    }
+
+    /// Width / height of the crop as displayed. `frame` is the displayed frame's ratio,
+    /// `custom` the custom W:H; `portrait` turns landscape ratios upright.
+    pub fn ratio(self, frame: f32, custom: (f32, f32), portrait: bool) -> Option<f32> {
+        let (a, b) = match self {
+            Aspect::Free => return None,
+            Aspect::Original => return Some(frame),
+            Aspect::R3x2 => (3.0, 2.0),
+            Aspect::R4x3 => (4.0, 3.0),
+            Aspect::R5x4 => (5.0, 4.0),
+            Aspect::R7x5 => (7.0, 5.0),
+            Aspect::R1x1 => (1.0, 1.0),
+            Aspect::R16x9 => (16.0, 9.0),
+            Aspect::Custom => (custom.0.max(0.01), custom.1.max(0.01)),
+        };
+        Some(if portrait { b / a } else { a / b })
+    }
+}
+
 /// The "Crop" palette: output size and resolution.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -85,6 +145,10 @@ pub struct CropSettings {
     pub out_h: f32,
     /// Requested file size for "Keep this File Size", in MB.
     pub file_mb: f32,
+    /// Ratio imposed on the crop marquee.
+    pub aspect: Aspect,
+    pub aspect_custom: (f32, f32),
+    pub portrait: bool,
 }
 
 impl Default for CropSettings {
@@ -97,6 +161,9 @@ impl Default for CropSettings {
             out_w: 6.0,
             out_h: 4.0,
             file_mb: 20.0,
+            aspect: Aspect::Free,
+            aspect_custom: (3.0, 2.0),
+            portrait: false,
         }
     }
 }
@@ -215,14 +282,27 @@ impl Default for PreviewPrefs {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AutoActions {
     pub preview_single: bool,
     pub preview_multiple: bool,
-    pub thumbs_few: bool,
+    /// Strip overview and vignettes as soon as film is inserted in a strip holder.
+    pub thumbs_on_insert: bool,
     pub thumbs_many: bool,
     pub af_on_focus_move: bool,
+}
+
+impl Default for AutoActions {
+    fn default() -> Self {
+        AutoActions {
+            preview_single: false,
+            preview_multiple: false,
+            thumbs_on_insert: true,
+            thumbs_many: false,
+            af_on_focus_move: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -390,8 +470,10 @@ impl Default for GuiSettings {
             save_raw: false,
             film_kind: FilmKind::NegColor,
             grayscale: false,
+            // 35 mm frames are read upright by the LS-40: turn them landscape by default
             proc: ProcessSettings {
                 film: FilmType::ColorNegative,
+                rotate: 3,
                 ..Default::default()
             },
             enables: ToolEnables::default(),
@@ -441,6 +523,20 @@ pub fn config_dir() -> PathBuf {
 
 pub fn path() -> PathBuf {
     config_dir().join("settings.json")
+}
+
+/// Where every raw (unprocessed) scan is kept when it is not saved next to the image:
+/// `$XDG_CACHE_HOME/opencoolscan/raw` (or `~/.cache/…`); `OCS_RAW_DIR` overrides it.
+pub fn raw_cache_dir() -> PathBuf {
+    if let Some(d) = std::env::var_os("OCS_RAW_DIR") {
+        return PathBuf::from(d);
+    }
+    std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
+        .unwrap_or_else(std::env::temp_dir)
+        .join("opencoolscan")
+        .join("raw")
 }
 
 /// Folder holding the named settings of the Settings menu ("Saved Settings").
@@ -558,6 +654,15 @@ mod tests {
             FilmType::ColorNegative
         );
         assert_eq!(film_type(FilmKind::NegMono, false), FilmType::BwNegative);
+    }
+
+    #[test]
+    fn aspect_ratios_follow_orientation() {
+        assert_eq!(Aspect::Free.ratio(0.66, (3.0, 2.0), false), None);
+        assert_eq!(Aspect::R3x2.ratio(0.66, (3.0, 2.0), false), Some(1.5));
+        assert_eq!(Aspect::R3x2.ratio(0.66, (3.0, 2.0), true), Some(2.0 / 3.0));
+        assert_eq!(Aspect::Original.ratio(0.66, (3.0, 2.0), true), Some(0.66));
+        assert_eq!(Aspect::Custom.ratio(1.0, (10.0, 8.0), false), Some(1.25));
     }
 
     #[test]

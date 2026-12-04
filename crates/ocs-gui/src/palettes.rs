@@ -10,7 +10,7 @@ use ocs_core::scanner::AutoExposure;
 
 use crate::app::{App, Cursor};
 use crate::curves::{self, CurveCmd};
-use crate::settings::{CropMode, Unit};
+use crate::settings::{Aspect, CropMode, Unit};
 use crate::theme::{self, Dir, Icon};
 
 pub struct PaletteDef {
@@ -251,19 +251,48 @@ impl App {
     #[allow(clippy::needless_range_loop)] // the index addresses PALETTES and st.expanded
     pub fn tool_palette(&mut self, ctx: &egui::Context, area: Rect) {
         let mut open = self.palette_open;
+        // fixed width: only the height can be changed (the content never widens it)
+        const W: f32 = 322.0;
+        let target = match self.target {
+            crate::app::Target::Scan => "Scan window".to_string(),
+            crate::app::Target::Doc(id) => self
+                .docs
+                .iter()
+                .find(|d| d.id == id)
+                .map(|d| d.title.clone())
+                .unwrap_or_default(),
+        };
         egui::Window::new("Tool Palette 1")
             .id(egui::Id::new("tool_palette"))
             .title_bar(false)
-            .default_pos(Pos2::new(area.right() - 340.0, area.top() + 4.0))
-            .default_size(Vec2::new(330.0, area.height() - 12.0))
-            .min_width(320.0)
+            .default_pos(Pos2::new(area.right() - W - 22.0, area.top() + 4.0))
+            .default_size(Vec2::new(W, area.height() - 12.0))
+            .min_width(W)
+            .max_width(W)
             .constrain_to(area)
-            .resizable(true)
+            .resizable([false, true])
             .collapsible(false)
             .show(ctx, |ui| {
+                ui.set_width(W);
                 if theme::title_bar(ui, "Tool Palette 1", true) {
                     open = false;
                 }
+                // which window the palettes act on (Nikon Scan: the active window)
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("Editing:")
+                            .small()
+                            .color(theme::pal().text_dim),
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(&target)
+                                .small()
+                                .color(theme::pal().accent),
+                        )
+                        .truncate(),
+                    );
+                });
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
@@ -534,6 +563,70 @@ impl App {
                     }
                 });
         };
+        // aspect ratio of the crop marquee
+        let before = (
+            self.st.crop.aspect,
+            self.st.crop.aspect_custom,
+            self.st.crop.portrait,
+        );
+        ui.horizontal(|ui| {
+            theme::label(ui, "Aspect ratio:");
+            egui::ComboBox::from_id_salt("crop_aspect")
+                .width(84.0)
+                .selected_text(self.st.crop.aspect.label())
+                .show_ui(ui, |ui| {
+                    for a in Aspect::ALL {
+                        ui.selectable_value(&mut self.st.crop.aspect, a, a.label());
+                    }
+                });
+            let fixed = !matches!(
+                self.st.crop.aspect,
+                Aspect::Free | Aspect::Original | Aspect::R1x1
+            );
+            let label = if self.st.crop.portrait {
+                "Portrait"
+            } else {
+                "Landscape"
+            };
+            if ui
+                .add_enabled(
+                    fixed,
+                    egui::Button::new(label).min_size(Vec2::new(78.0, 20.0)),
+                )
+                .on_hover_text("Turn the ratio between landscape and portrait")
+                .clicked()
+            {
+                self.st.crop.portrait = !self.st.crop.portrait;
+            }
+        });
+        if self.st.crop.aspect == Aspect::Custom {
+            ui.horizontal(|ui| {
+                ui.add_space(86.0);
+                let c = &mut self.st.crop.aspect_custom;
+                ui.add(
+                    egui::DragValue::new(&mut c.0)
+                        .range(0.1..=100.0)
+                        .speed(0.05)
+                        .max_decimals(2),
+                );
+                theme::label(ui, ":");
+                ui.add(
+                    egui::DragValue::new(&mut c.1)
+                        .range(0.1..=100.0)
+                        .speed(0.05)
+                        .max_decimals(2),
+                );
+            });
+        }
+        if (
+            self.st.crop.aspect,
+            self.st.crop.aspect_custom,
+            self.st.crop.portrait,
+        ) != before
+        {
+            self.crop_aspect_dirty = true;
+        }
+        theme::etched(ui);
         ui.radio_value(
             &mut self.st.crop.mode,
             CropMode::KeepCrop,
@@ -862,41 +955,6 @@ impl App {
             if nslider(ui, "Highlight Adj.:", &mut hl, 0.0..=100.0, 1.0, 0, "", dee) {
                 p.highlights = hl / 100.0;
             }
-            theme::etched(ui);
-            ui.label(
-                egui::RichText::new("Scratch and spot removal without infrared (OpenCoolScan)")
-                    .color(theme::pal().text_dim)
-                    .small(),
-            );
-            let mut us = (p.unscratch * 100.0).round();
-            if nslider(ui, "Scratches:", &mut us, 0.0..=100.0, 1.0, 0, "", true) {
-                p.unscratch = us / 100.0;
-            }
-            ui.horizontal(|ui| {
-                ui.add_space(30.0);
-                ui.add_enabled_ui(p.unscratch > 0.0, |ui| {
-                    egui::ComboBox::from_id_salt("scratch_pol")
-                        .width(100.0)
-                        .selected_text(match p.scratch_polarity {
-                            Polarity::Both => "Light + dark",
-                            Polarity::Bright => "Light",
-                            Polarity::Dark => "Dark",
-                        })
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(
-                                &mut p.scratch_polarity,
-                                Polarity::Both,
-                                "Light + dark",
-                            );
-                            ui.selectable_value(&mut p.scratch_polarity, Polarity::Bright, "Light");
-                            ui.selectable_value(&mut p.scratch_polarity, Polarity::Dark, "Dark");
-                        });
-                });
-                ui.checkbox(
-                    &mut p.despot,
-                    egui::RichText::new("Spots").color(theme::pal().text_dim),
-                );
-            });
         }
         ui.horizontal(|ui| {
             ui.add_space(30.0);
@@ -907,6 +965,57 @@ impl App {
                 self.ice_more = !self.ice_more;
             }
         });
+        theme::etched(ui);
+        // OpenCoolScan addition, always visible: works on silver B&W film, where ICE cannot
+        ui.label(
+            egui::RichText::new("Scratch & Dust Removal (no infrared)").color(theme::pal().text),
+        );
+        let p = &mut self.st.proc;
+        let mut on = p.unscratch > 0.0;
+        if ui
+            .checkbox(&mut on, egui::RichText::new("Remove scratches").color(theme::pal().text_dim))
+            .on_hover_text("Removes long scratches running along the film, without infrared: also works on silver B&W film.")
+            .changed()
+        {
+            p.unscratch = if on { 0.5 } else { 0.0 };
+        }
+        let mut us = (p.unscratch * 100.0).round();
+        if nslider(ui, "Strength:", &mut us, 0.0..=100.0, 1.0, 0, "", on) {
+            p.unscratch = (us / 100.0).max(if on { 0.01 } else { 0.0 });
+        }
+        ui.horizontal(|ui| {
+            ui.allocate_ui(Vec2::new(76.0, 18.0), |ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    theme::label(ui, "Scratches:")
+                });
+            });
+            ui.add_enabled_ui(on, |ui| {
+                egui::ComboBox::from_id_salt("scratch_pol")
+                    .width(110.0)
+                    .selected_text(match p.scratch_polarity {
+                        Polarity::Both => "Light + dark",
+                        Polarity::Bright => "Light",
+                        Polarity::Dark => "Dark",
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut p.scratch_polarity,
+                            Polarity::Both,
+                            "Light + dark",
+                        );
+                        ui.selectable_value(&mut p.scratch_polarity, Polarity::Bright, "Light");
+                        ui.selectable_value(&mut p.scratch_polarity, Polarity::Dark, "Dark");
+                    });
+            });
+        });
+        ui.checkbox(
+            &mut p.despot,
+            egui::RichText::new("Remove dust spots").color(theme::pal().text_dim),
+        )
+        .on_hover_text("Removes small dust specks without infrared.");
+        if on || p.despot {
+            ui.small(egui::RichText::new("The scan window's preview only approximates it: judge it in the image window at 1:1.").color(theme::pal().text_dim));
+        }
         ui.vertical_centered(|ui| {
             if ui
                 .add_enabled(
@@ -1020,7 +1129,9 @@ impl App {
             theme::label(ui, "Strip Film Offset");
             let mut off = self.st.offset_mm as f32;
             if nslider(ui, "Offset:", &mut off, -10.0..=10.0, 0.1, 1, "mm", true) {
-                self.st.offset_mm = off as f64;
+                // moves every frame, like dragging frame 1 in the thumbnail drawer
+                let now = self.st.offset_mm;
+                self.nudge_frame(1, off as f64 - now);
             }
             ui.horizontal(|ui| {
                 ui.add_space(20.0);

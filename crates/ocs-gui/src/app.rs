@@ -19,6 +19,7 @@ use ocs_core::workflow::DetectedFrame;
 use ocs_core::{workflow, RawImage};
 
 use crate::curves::{CurveCmd, EditorState};
+use crate::docview::{self, EditState};
 use crate::settings::{self, film_type, GuiSettings};
 use crate::theme::{self, Icon};
 use crate::worker::{self, Cmd, Event, SaveSpec, ScanJob};
@@ -129,11 +130,41 @@ pub struct Thumb {
 pub struct Doc {
     pub id: u64,
     pub title: String,
+    /// Latest processed image (full resolution once `full_gen == gen`).
     pub img: RawImage,
     pub tex: Option<TextureHandle>,
     pub path: Option<PathBuf>,
     pub open: bool,
+    /// Physical pixels per image pixel (1.0 = 1:1); 0 = fit to the window.
     pub zoom: f32,
+    pub maximized: bool,
+    /// The unprocessed full-resolution scan, kept to re-process without rescanning.
+    pub raw: Option<Arc<RawImage>>,
+    pub raw_path: Option<PathBuf>,
+    /// Settings of this image (None = no raw scan: not editable).
+    pub edit: Option<docview::EditState>,
+    /// Settings generation, the one rendered at full resolution, the one on screen.
+    pub gen: u64,
+    pub full_gen: u64,
+    pub tex_gen: u64,
+    /// Settings last sent to the renderer, and when the settings last changed.
+    pub sent: Option<ProcessSettings>,
+    pub changed_at: Option<std::time::Instant>,
+    pub scroll: Vec2,
+}
+
+/// Window the tool palette edits.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Target {
+    Scan,
+    Doc(u64),
+}
+
+/// Low-resolution overview of the whole strip holder (from frame detection), kept until
+/// new film is inserted; the vignettes are cut from it.
+pub struct Strip {
+    pub overview: RawImage,
+    pub tex: Option<TextureHandle>,
 }
 
 #[derive(Default)]
@@ -181,7 +212,10 @@ pub struct App {
     pub preview_img: Option<RawImage>,
     pub proc_dirty: bool,
     pub crops: BTreeMap<u32, Crop>,
-    pub drag_start: Option<(f32, f32)>,
+    /// Crop marquee being dragged: grip, marquee and pointer at the start (display coords).
+    pub crop_drag: Option<(crate::crop::Grip, Rect, egui::Pos2)>,
+    /// The crop ratio setting changed: refit the marquee.
+    pub crop_aspect_dirty: bool,
     pub thumbs: BTreeMap<u32, Thumb>,
     pub histogram: [Vec<u32>; 4],
     /// Pixel under the cursor in the preview (R, G, B 0..255).
@@ -190,6 +224,7 @@ pub struct App {
 
     // scan window
     pub scan_window_open: bool,
+    pub scan_maximized: bool,
     pub drawer_open: bool,
     pub drawer_thumbs: bool,
     pub tab: PreviewTab,
@@ -217,8 +252,30 @@ pub struct App {
     pub dlg: Dialogs,
     pub prefs_draft: Option<crate::prefs::PrefsDraft>,
 
+    /// Window edited by the tool palette; the scan window's settings while an image
+    /// window is being edited.
+    pub target: Target,
+    pub scan_backup: Option<EditState>,
+    render_tx: Sender<docview::Job>,
+    render_rx: Receiver<docview::Done>,
+    /// Edit state and settings of the scan in progress (given to its image windows).
+    pending_scan: Option<(EditState, ProcessSettings)>,
+
+    pub strip: Option<Strip>,
+    /// Position adjustment of each frame (mm along the film), on top of `st.offset_mm`.
+    pub frame_offsets: BTreeMap<u32, f64>,
+    /// Frames with a real preview (not just a vignette).
+    pub real_previews: BTreeSet<u32>,
+    /// Make the strip overview as soon as the scanner is idle (film just inserted).
+    pub auto_overview: bool,
+    /// Frame position editor open in the thumbnail drawer, frame being dragged there.
+    pub strip_edit: bool,
+    pub strip_drag: Option<(u32, f64, f32)>,
+
     saved_json: String,
     last_save_check: std::time::Instant,
+    /// Last silent check of the film holder.
+    last_poll: std::time::Instant,
     /// Scripted actions for headless testing (OCS_GUI_SCRIPT="preview,palette=curves,...").
     script: VecDeque<String>,
 }
@@ -230,6 +287,10 @@ impl App {
         let cancel = Arc::new(AtomicBool::new(false));
         let ctx = cc.egui_ctx.clone();
         worker::spawn(rx_cmd, tx_ev, cancel.clone(), move || ctx.request_repaint());
+        let (render_tx, rx_job) = channel();
+        let (tx_done, render_rx) = channel();
+        let ctx2 = cc.egui_ctx.clone();
+        docview::spawn(rx_job, tx_done, move || ctx2.request_repaint());
         let mut st = settings::load();
         theme::apply(&cc.egui_ctx, st.prefs.dark_theme);
         if st.expanded.len() < crate::palettes::PALETTES.len() {
@@ -263,14 +324,16 @@ impl App {
             preview_img: None,
             proc_dirty: true,
             crops: BTreeMap::new(),
-            drag_start: None,
+            crop_drag: None,
+            crop_aspect_dirty: false,
             thumbs: BTreeMap::new(),
             histogram: Default::default(),
             cursor_rgb: None,
             cursor_xy: None,
             scan_window_open: true,
-            drawer_open: false,
-            drawer_thumbs: false,
+            scan_maximized: false,
+            drawer_open: true,
+            drawer_thumbs: true,
             tab: PreviewTab::Processed,
             help_text: String::new(),
             cursor: Cursor::Select,
@@ -291,8 +354,20 @@ impl App {
             next_doc: 1,
             dlg: Dialogs::default(),
             prefs_draft: None,
+            target: Target::Scan,
+            scan_backup: None,
+            render_tx,
+            render_rx,
+            pending_scan: None,
+            strip: None,
+            frame_offsets: BTreeMap::new(),
+            real_previews: BTreeSet::new(),
+            auto_overview: false,
+            strip_edit: false,
+            strip_drag: None,
             saved_json,
             last_save_check: std::time::Instant::now(),
+            last_poll: std::time::Instant::now(),
             script: std::env::var("OCS_GUI_SCRIPT")
                 .map(|v| {
                     v.split(',')
@@ -321,6 +396,8 @@ impl App {
             // straddle the holder slots, like a real roll
             exposed_frames: env_u32("OCS_SIM_EXPOSED", 6),
             picture_shift: env_u32("OCS_SIM_SHIFT", 0),
+            // OCS_SIM_FRAMES=1: slide mount, 0: no holder
+            frames: env_u32("OCS_SIM_FRAMES", 6),
             ..Default::default()
         })
     }
@@ -362,54 +439,169 @@ impl App {
     }
 
     /// Process settings with the palettes' on/off switches and the film menus applied.
+    /// Settings of the scan window (previews, scans), whichever window is being edited.
     pub fn effective_proc(&self, natural: bool) -> ProcessSettings {
-        let base = &self.st.proc;
-        let mut s = if natural {
-            ProcessSettings {
-                film: base.film,
-                auto_levels: base.auto_levels,
-                negative_clip: base.negative_clip,
-                negative_white_clip: base.negative_white_clip,
-                film_base: base.film_base,
-                ..Default::default()
-            }
-        } else {
-            base.clone()
-        };
-        s.film = self.film();
-        s.hw_inverted = self.st.hw_negative;
-        let e = self.st.enables;
-        s.dust = if e.ice {
-            self.ice_mode()
-        } else {
-            DustMode::Off
-        };
-        if !natural {
-            if !e.post_processing {
-                s.restore_colors = 0.0;
-                s.grain = 0.0;
-            }
-            if !e.dee {
-                s.shadows = 0.0;
-                s.highlights = 0.0;
-            }
-            if !e.curves {
-                s.curve = Default::default();
-                s.channel_curves = Default::default();
-            }
-            if !e.color_balance {
-                s.brightness = 0.0;
-                s.contrast = 0.0;
-                s.color_balance = [0.0; 3];
-            }
-            if !e.usm {
-                s.sharpen = 0.0;
-            }
-            if !e.lch {
-                s.lch = Default::default();
+        docview::effective(&self.scan_edit(), natural)
+    }
+
+    /// What the tool palette currently edits.
+    pub fn current_edit(&self) -> EditState {
+        EditState::of(&self.st)
+    }
+
+    /// The scan window's edit state.
+    pub fn scan_edit(&self) -> EditState {
+        match (&self.target, &self.scan_backup) {
+            (Target::Doc(_), Some(b)) => b.clone(),
+            _ => self.current_edit(),
+        }
+    }
+
+    /// Make `t` the window edited by the tool palette (Nikon Scan: the active window).
+    pub fn activate(&mut self, t: Target) {
+        if t == self.target {
+            return;
+        }
+        if let Target::Doc(id) = t {
+            if !self
+                .docs
+                .iter()
+                .any(|d| d.id == id && d.open && d.edit.is_some())
+            {
+                return; // not editable (no raw scan)
             }
         }
-        s
+        let cur = self.current_edit();
+        match self.target {
+            Target::Scan => self.scan_backup = Some(cur.clone()),
+            Target::Doc(id) => {
+                if let Some(d) = self.docs.iter_mut().find(|d| d.id == id) {
+                    d.edit = Some(cur.clone());
+                }
+            }
+        }
+        let next = match t {
+            Target::Scan => self.scan_backup.take().unwrap_or(cur),
+            Target::Doc(id) => self
+                .docs
+                .iter()
+                .find(|d| d.id == id)
+                .and_then(|d| d.edit.clone())
+                .unwrap_or(cur),
+        };
+        next.store(&mut self.st);
+        self.target = t;
+        self.proc_dirty = true;
+    }
+
+    /// Settings to persist: the scan window's, even while an image is being edited.
+    pub fn settings_for_save(&self) -> GuiSettings {
+        let mut st = self.st.clone();
+        if let (Target::Doc(_), Some(b)) = (&self.target, &self.scan_backup) {
+            b.store(&mut st);
+        }
+        st
+    }
+
+    /// Start of every scanner action: the scanner works for the scan window.
+    fn scanner_action(&mut self) -> bool {
+        if !self.ready() {
+            return false;
+        }
+        self.activate(Target::Scan);
+        true
+    }
+
+    /// Where each frame is scanned along the strip (start, end in mm), with the strip
+    /// offset and each frame's own adjustment applied.
+    pub fn strip_positions(&self) -> Vec<(f64, f64)> {
+        let Some(caps) = self.caps() else {
+            return vec![];
+        };
+        let off = |k: u32| self.st.offset_mm + self.frame_offsets.get(&k).copied().unwrap_or(0.0);
+        match &self.layout {
+            Some(l) if !l.is_empty() => l
+                .iter()
+                .enumerate()
+                .map(|(i, f)| {
+                    let len = (f.length_mm() + 2.0 * workflow::DETECTED_MARGIN_MM)
+                        .min(caps.boundary_y as f64 * caps.unit_mm);
+                    let start = (f.y0_mm + f.y1_mm) / 2.0 - len / 2.0 + off(i as u32 + 1);
+                    (start, start + len)
+                })
+                .collect(),
+            _ => {
+                let pitch = caps.frame_offset as f64 * caps.unit_mm;
+                let len = caps.boundary_y as f64 * caps.unit_mm;
+                (0..caps.frames)
+                    .map(|k| {
+                        let start = k as f64 * pitch + off(k + 1);
+                        (start, start + len)
+                    })
+                    .collect()
+            }
+        }
+    }
+
+    /// Re-cut the vignettes from the strip overview (instant: no scanning).
+    pub fn rebuild_strip_thumbs(&mut self) {
+        let Some(strip) = &self.strip else { return };
+        let ov = &strip.overview;
+        let k = ov.res_y.max(1) as f64 / 25.4;
+        let mut thumbs = BTreeMap::new();
+        for (i, (y0, y1)) in self.strip_positions().into_iter().enumerate() {
+            let r0 = ((y0 * k).round().max(0.0) as u32).min(ov.height.saturating_sub(1));
+            let r1 = ((y1 * k).round().max(0.0) as u32).clamp(r0 + 1, ov.height);
+            thumbs.insert(
+                i as u32 + 1,
+                Thumb {
+                    raw: ov.crop(0, r0, ov.width, r1 - r0),
+                    tex: None,
+                    dirty: true,
+                },
+            );
+        }
+        self.thumbs = thumbs;
+        self.proc_dirty = true;
+    }
+
+    /// Move frame `frame` by `delta_mm` along the film: frame 1 moves the whole strip (as
+    /// Nikon Scan's first-frame offset), the others move alone.
+    pub fn nudge_frame(&mut self, frame: u32, delta_mm: f64) {
+        if delta_mm == 0.0 {
+            return;
+        }
+        if frame <= 1 {
+            self.st.offset_mm = (self.st.offset_mm + delta_mm).clamp(-10.0, 10.0);
+            self.previews.clear();
+            self.real_previews.clear();
+            self.covers.clear();
+        } else {
+            let o = self.frame_offsets.entry(frame).or_insert(0.0);
+            *o = (*o + delta_mm).clamp(-10.0, 10.0);
+            self.previews.remove(&frame);
+            self.real_previews.remove(&frame);
+            self.covers.remove(&frame);
+        }
+        self.rebuild_strip_thumbs();
+    }
+
+    /// Forget everything about the film in the holder (new film, holder changed).
+    pub fn forget_film(&mut self) {
+        self.layout = None;
+        self.strip = None;
+        self.frame_offsets.clear();
+        self.previews.clear();
+        self.real_previews.clear();
+        self.covers.clear();
+        self.thumbs.clear();
+        self.crops.clear();
+        self.selected.clear();
+        self.frame = 1;
+        self.view = None;
+        self.preview_tex = None;
+        self.preview_img = None;
+        self.proc_dirty = true;
     }
 
     /// Settings for the on-screen preview (no IR kept; ICE only if the preferences say so).
@@ -453,6 +645,21 @@ impl App {
             x1: c.u1 as f64 * wmm,
             y1: c.v1 as f64 * hmm,
         })
+    }
+
+    /// Size in mm (scanner orientation) of the frame shown in the preview: the detected
+    /// picture with its margin, or the holder's whole frame window.
+    pub fn frame_mm(&self, frame: u32) -> (f64, f64) {
+        if let Some(a) = self.scan_params(frame, Context::Preview).area {
+            return ((a.x1 - a.x0).abs().max(0.1), (a.y1 - a.y0).abs().max(0.1));
+        }
+        let caps = self.caps();
+        (
+            caps.map(|c| c.boundary_x as f64 * c.unit_mm)
+                .unwrap_or(25.1),
+            caps.map(|c| c.boundary_y as f64 * c.unit_mm)
+                .unwrap_or(37.9),
+        )
     }
 
     /// Size in mm of the scanned area (crop, or the whole frame) for the current frame.
@@ -545,7 +752,7 @@ impl App {
             auto_exposure: if ae_on { self.st.ae } else { AutoExposure::Off },
             focus,
             lines_per_read: 16,
-            offset_mm: self.st.offset_mm,
+            offset_mm: self.st.offset_mm + self.frame_offsets.get(&frame).copied().unwrap_or(0.0),
         };
         if let (Some(layout), Some(caps)) = (&self.layout, self.caps()) {
             if let Some(f) = layout.get(frame as usize - 1) {
@@ -556,7 +763,8 @@ impl App {
                     .filter(|c| !c.is_full() && ctx != Context::Preview);
                 let mut q =
                     workflow::params_for_detected(&p, f, caps, workflow::DETECTED_MARGIN_MM);
-                q.offset_mm += self.st.offset_mm;
+                q.offset_mm +=
+                    self.st.offset_mm + self.frame_offsets.get(&frame).copied().unwrap_or(0.0);
                 if let (Some(c), Some(a)) = (user_crop, q.area) {
                     let c = c.norm();
                     let (w, h) = (a.x1 - a.x0, a.y1 - a.y0);
@@ -584,10 +792,59 @@ impl App {
         self.n_frames() > 1
     }
 
+    /// Frames the inserted holder can take (0 = no holder detected).
+    pub fn holder_frames(&self) -> u32 {
+        self.caps().map(|c| c.frames).unwrap_or(0)
+    }
+
+    /// While idle, re-read the holder every few seconds so that inserting, removing or
+    /// swapping it updates the window (Nikon Scan does the same).
+    fn poll_holder(&mut self, ctx: &egui::Context) {
+        let period = std::time::Duration::from_secs(3);
+        if self.device.is_none() || self.busy || !self.scan_window_open {
+            return;
+        }
+        if self.last_poll.elapsed() >= period {
+            self.last_poll = std::time::Instant::now();
+            let _ = self.tx.send(Cmd::Poll);
+        }
+        ctx.request_repaint_after(period);
+    }
+
+    fn holder_changed(&mut self, caps: Capabilities) {
+        let Some(d) = self.device.as_mut() else {
+            return;
+        };
+        let changed = d.caps.frames != caps.frames;
+        let frames = caps.frames;
+        d.caps = caps;
+        if changed {
+            self.log.push(match frames {
+                0 => "Film holder removed.".to_string(),
+                1 => "Film holder: one frame (slide mount).".to_string(),
+                n => format!("Film holder: {n} frames (strip holder)."),
+            });
+            // new film: the vignettes, previews and positions of the old one are gone
+            self.forget_film();
+            self.st.offset_mm = 0.0;
+            self.drawer_open = true;
+            self.auto_overview = frames > 1 && self.st.prefs.auto.thumbs_on_insert;
+        }
+    }
+
+    /// The film was just inserted: make the strip overview (Preferences > Automatic
+    /// Actions > Thumbnail when film is inserted), as soon as the scanner is idle.
+    fn run_auto_overview(&mut self) {
+        if self.auto_overview && self.ready() && self.strip_adapter() {
+            self.auto_overview = false;
+            self.do_detect();
+        }
+    }
+
     // ------------------------------------------------------------------ actions
 
     pub fn do_preview(&mut self) {
-        if !self.ready() {
+        if !self.scanner_action() {
             return;
         }
         let params = self.scan_params(self.frame, Context::Preview);
@@ -598,7 +855,7 @@ impl App {
     }
 
     pub fn do_autofocus(&mut self) {
-        if !self.ready() {
+        if !self.scanner_action() {
             return;
         }
         let mut params = self.scan_params(self.frame, Context::Single);
@@ -610,7 +867,7 @@ impl App {
 
     pub fn do_autoexposure(&mut self) {
         // Nikon's AE button runs a preview with auto exposure forced on.
-        if !self.ready() {
+        if !self.scanner_action() {
             return;
         }
         let mut params = self.scan_params(self.frame, Context::Preview);
@@ -626,7 +883,7 @@ impl App {
     }
 
     pub fn do_eject(&mut self) {
-        if !self.ready() {
+        if !self.scanner_action() {
             return;
         }
         self.previews.clear();
@@ -639,7 +896,7 @@ impl App {
     }
 
     pub fn do_thumbnails(&mut self) {
-        if !self.ready() {
+        if !self.scanner_action() {
             return;
         }
         self.thumbs.clear();
@@ -663,7 +920,7 @@ impl App {
     }
 
     pub fn do_detect(&mut self) {
-        if !self.ready() {
+        if !self.scanner_action() {
             return;
         }
         let params = self.scan_params(1, Context::Preview);
@@ -684,7 +941,7 @@ impl App {
     /// The Scan button: batch scans first show the File Saving Options when the
     /// preferences ask for it.
     pub fn press_scan(&mut self) {
-        if !self.ready() {
+        if !self.scanner_action() {
             return;
         }
         let batch = self.scan_frames().len() > 1;
@@ -696,7 +953,7 @@ impl App {
     }
 
     pub fn start_scan(&mut self) {
-        if !self.ready() {
+        if !self.scanner_action() {
             return;
         }
         let frames = self.scan_frames();
@@ -707,6 +964,7 @@ impl App {
             Context::Single
         };
         let settings = self.effective_proc(false);
+        self.pending_scan = Some((self.scan_edit(), settings.clone()));
         let jobs: Vec<(u32, ScanParams)> = frames
             .iter()
             .enumerate()
@@ -757,6 +1015,7 @@ impl App {
                 settings,
                 save,
                 stop_on_errors: !batch || self.st.prefs.batch.stop_on_errors,
+                raw_dir: settings::raw_cache_dir(),
             })),
         );
         self.queue = frames.iter().map(|f| format!("Item {f} Scan")).collect();
@@ -800,19 +1059,84 @@ impl App {
             path,
             open: true,
             zoom: 0.0,
+            maximized: false,
+            raw: None,
+            raw_path: None,
+            edit: None,
+            gen: 0,
+            full_gen: 0,
+            tex_gen: u64::MAX,
+            sent: None,
+            changed_at: None,
+            scroll: Vec2::ZERO,
         });
     }
 
+    /// Open a raw scan (an unprocessed RGB+IR TIFF kept by OpenCoolScan, or saved with
+    /// "Also save the raw scan") to process it with the current settings.
+    pub fn open_raw(&mut self, path: PathBuf) {
+        match output::load(&path) {
+            Ok(raw) => {
+                let title = path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                let edit = self.scan_edit();
+                let settings = docview::effective(&edit, false);
+                // shown at once at low resolution; the renderer replaces it
+                let f = raw.width.max(raw.height).div_ceil(1400).max(1);
+                let (quick, _) = process::process(&raw.downsample(f), &settings);
+                self.add_doc(title, quick, None);
+                if let Some(d) = self.docs.last_mut() {
+                    d.raw = Some(Arc::new(raw));
+                    d.raw_path = Some(path);
+                    d.edit = Some(edit);
+                    d.sent = None; // render at full resolution now
+                    d.changed_at =
+                        Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
+                }
+            }
+            Err(e) => self.dlg.message = Some(format!("Error opening {}: {e}", path.display())),
+        }
+    }
+
+    /// The processed image of a window, at full resolution with its current settings
+    /// (rendered now if the background rendering is not finished).
+    pub fn doc_output(&mut self, id: u64) -> Option<RawImage> {
+        if self.target == Target::Doc(id) {
+            let cur = self.current_edit();
+            if let Some(d) = self.docs.iter_mut().find(|d| d.id == id) {
+                d.edit = Some(cur);
+            }
+        }
+        let d = self.docs.iter().find(|d| d.id == id)?;
+        match (&d.raw, &d.edit) {
+            (Some(raw), Some(e)) => {
+                let s = docview::effective(e, false);
+                if d.full_gen == d.gen && d.sent.as_ref() == Some(&s) && d.img.width > 0 {
+                    Some(d.img.clone())
+                } else {
+                    Some(process::process(raw, &s).0)
+                }
+            }
+            _ => Some(d.img.clone()),
+        }
+    }
+
     pub fn active_doc(&mut self) -> Option<&mut Doc> {
+        if let Target::Doc(id) = self.target {
+            if let Some(i) = self.docs.iter().position(|d| d.id == id && d.open) {
+                return self.docs.get_mut(i);
+            }
+        }
         self.docs.iter_mut().rev().find(|d| d.open)
     }
 
     pub fn save_doc_as(&mut self) {
         let fmt = self.st.prefs.default_format;
-        let q = self.st.prefs.jpeg_quality;
         let dir = self.st.out_dir.clone();
         let Some(doc) = self.active_doc() else { return };
-        let name = doc.title.clone();
+        let (id, name) = (doc.id, doc.title.clone());
         if let Some(p) = rfd::FileDialog::new()
             .set_directory(&dir)
             .set_file_name(&name)
@@ -822,16 +1146,28 @@ impl App {
             .save_file()
         {
             let f = Format::from_path(&p, matches!(fmt, Format::Tiff16 | Format::Png16));
-            match output::save(&doc.img, &p, f, q) {
-                Ok(()) => {
+            self.save_doc(id, p, f);
+        }
+    }
+
+    /// File > Save: write the image again where it was saved (with its new settings).
+    pub fn save_doc(&mut self, id: u64, p: PathBuf, f: Format) {
+        let q = self.st.prefs.jpeg_quality;
+        let Some(img) = self.doc_output(id) else {
+            return;
+        };
+        match output::save(&img, &p, f, q) {
+            Ok(()) => {
+                if let Some(doc) = self.docs.iter_mut().find(|d| d.id == id) {
                     doc.title = p
                         .file_name()
                         .map(|s| s.to_string_lossy().to_string())
                         .unwrap_or_default();
-                    doc.path = Some(p);
+                    doc.path = Some(p.clone());
                 }
-                Err(e) => self.dlg.message = Some(format!("Error writing the image: {e}")),
+                self.status = format!("Saved {}", p.display());
             }
+            Err(e) => self.dlg.message = Some(format!("Error writing the image: {e}")),
         }
     }
 
@@ -890,11 +1226,15 @@ impl App {
                     });
                     self.scan_window_open = true;
                     self.status = "Ready.".into();
+                    self.forget_film();
+                    let multi = self.device.as_ref().is_some_and(|d| d.caps.frames > 1);
+                    self.auto_overview = multi && self.st.prefs.auto.thumbs_on_insert;
                 }
                 Event::Status(s) => self.status = s,
                 Event::Progress(p) => self.progress = p,
                 Event::Preview { frame, raw } => {
                     self.previews.insert(frame, raw);
+                    self.real_previews.insert(frame);
                     self.covers.insert(
                         frame,
                         std::mem::replace(&mut self.pending_cover, Crop::FULL),
@@ -902,33 +1242,25 @@ impl App {
                     self.frame = frame;
                     self.proc_dirty = true;
                 }
-                Event::Strip { frames, thumbs } => {
+                Event::Strip { frames, overview } => {
                     self.log
                         .push(format!("{} picture(s) detected on the strip", frames.len()));
-                    self.layout = Some(frames);
-                    self.previews.clear();
-                    self.covers.clear();
-                    self.crops.clear();
-                    self.selected.clear();
-                    self.thumbs.clear();
-                    for (i, t) in thumbs.into_iter().enumerate() {
-                        self.thumbs.insert(
-                            i as u32 + 1,
-                            Thumb {
-                                raw: t,
-                                tex: None,
-                                dirty: true,
-                            },
-                        );
-                    }
-                    self.frame = 1;
-                    self.selected.insert(1);
+                    let sel = self.frame;
+                    self.forget_film();
+                    // detection placed the frames: start without any manual adjustment
+                    self.st.offset_mm = 0.0;
+                    self.layout = (!frames.is_empty()).then_some(frames);
+                    self.strip = Some(Strip {
+                        overview: *overview,
+                        tex: None,
+                    });
+                    self.rebuild_strip_thumbs();
+                    self.frame = sel.clamp(1, self.n_frames());
+                    self.selected.insert(self.frame);
                     self.drawer_open = true;
                     self.drawer_thumbs = true;
                 }
                 Event::Thumb { frame, raw } => {
-                    // until a real preview is made, the thumbnail stands in for it
-                    self.previews.entry(frame).or_insert_with(|| raw.clone());
                     if frame == self.frame {
                         self.proc_dirty = true;
                     }
@@ -945,6 +1277,8 @@ impl App {
                     frame,
                     path,
                     image,
+                    raw,
+                    raw_path,
                     warnings,
                 } => {
                     for w in warnings {
@@ -962,13 +1296,25 @@ impl App {
                     } else {
                         self.st.prefs.single.close_and_eject
                     };
-                    // Like Nikon Scan: the scanned image opens in its own window.
+                    // Like Nikon Scan: the scanned image opens in its own window; it keeps its
+                    // raw scan and settings, to be re-processed from the tool palette.
+                    let (edit, settings) = self
+                        .pending_scan
+                        .clone()
+                        .unwrap_or_else(|| (self.scan_edit(), self.effective_proc(false)));
                     self.add_doc(title, *image, path);
+                    if let Some(d) = self.docs.last_mut() {
+                        d.raw = Some(Arc::new(*raw));
+                        d.raw_path = raw_path;
+                        d.edit = Some(edit);
+                        d.sent = Some(settings);
+                    }
                     if close {
                         self.scan_window_open = false;
                     }
                 }
                 Event::Log(l) => self.log.push(l),
+                Event::Holder(caps) => self.holder_changed(caps),
                 Event::Focus(f) => self.focus_pos = f,
                 Event::Error(e) => {
                     self.log.push(format!("{} failed: {e}", self.task));
@@ -1000,7 +1346,15 @@ impl App {
         for t in self.thumbs.values_mut() {
             t.dirty = true;
         }
-        let Some(raw) = self.previews.get(&self.frame) else {
+        if let Some(s) = &mut self.strip {
+            s.tex = None;
+        }
+        // until the frame is previewed, its vignette stands in for the preview
+        let Some(raw) = self
+            .previews
+            .get(&self.frame)
+            .or_else(|| self.thumbs.get(&self.frame).map(|t| &t.raw))
+        else {
             self.preview_tex = None;
             self.preview_img = None;
             return;
@@ -1105,7 +1459,7 @@ impl App {
             return;
         }
         self.last_save_check = std::time::Instant::now();
-        let json = settings::to_json(&self.st);
+        let json = settings::to_json(&self.settings_for_save());
         if json != self.saved_json {
             settings::save_json(&json);
             self.saved_json = json;
@@ -1227,6 +1581,54 @@ impl App {
             "filesaving" => self.dlg.file_saving = true,
             "batchdlg" => self.dlg.batch = true,
             "about" => self.dlg.about = true,
+            "maximize" => self.scan_maximized = arg != "0",
+            "positions" => self.strip_edit = arg != "0",
+            "editdoc" => {
+                if let Some(id) = self.docs.last().map(|d| d.id) {
+                    self.activate(Target::Doc(id));
+                }
+            }
+            "doczoom" => {
+                if let Some(d) = self.docs.last_mut() {
+                    d.zoom = arg.parse().unwrap_or(1.0);
+                }
+            }
+            "unscratch" => {
+                self.st.proc.unscratch = arg.parse().unwrap_or(0.5);
+                self.st.proc.despot = true;
+            }
+            "brightness" => self.st.proc.brightness = arg.parse().unwrap_or(0.0),
+            "nudge" => {
+                if let Some((f, mm)) = arg.split_once(':') {
+                    if let (Ok(f), Ok(mm)) = (f.parse::<u32>(), mm.parse::<f64>()) {
+                        self.nudge_frame(f, mm);
+                    }
+                }
+            }
+            "dblclick" => {
+                let f: u32 = arg.parse().unwrap_or(1);
+                self.selected = [f].into();
+                self.frame = f;
+                if !self.real_previews.contains(&f) {
+                    self.do_preview();
+                }
+                self.proc_dirty = true;
+            }
+            "openraw" => self.open_raw(PathBuf::from(arg)),
+            "aspect" => {
+                self.st.crop.aspect = match arg {
+                    "3x2" => settings::Aspect::R3x2,
+                    "4x3" => settings::Aspect::R4x3,
+                    "1x1" => settings::Aspect::R1x1,
+                    "original" => settings::Aspect::Original,
+                    _ => settings::Aspect::Free,
+                };
+                self.crop_aspect_dirty = true;
+            }
+            "portrait" => {
+                self.st.crop.portrait = arg != "0";
+                self.crop_aspect_dirty = true;
+            }
             "theme" => self.st.prefs.dark_theme = arg != "light",
             "quit" => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             other => log::warn!("unknown script step {other}"),
@@ -1264,6 +1666,23 @@ impl App {
                         self.open_image(p);
                     }
                 }
+                if ui
+                    .button("Open Raw Scan...")
+                    .on_hover_text(
+                        "Re-process an unprocessed scan (RGB + infrared TIFF) without rescanning",
+                    )
+                    .clicked()
+                {
+                    ui.close_menu();
+                    let dir = settings::raw_cache_dir();
+                    if let Some(p) = rfd::FileDialog::new()
+                        .set_directory(&dir)
+                        .add_filter("Raw scans (TIFF)", &["tif", "tiff"])
+                        .pick_file()
+                    {
+                        self.open_raw(p);
+                    }
+                }
                 let has_doc = self.docs.iter().any(|d| d.open);
                 if ui
                     .add_enabled(has_doc, egui::Button::new("Close"))
@@ -1274,11 +1693,28 @@ impl App {
                     }
                     ui.close_menu();
                 }
+                let save_target = self
+                    .active_doc()
+                    .and_then(|d| d.path.clone().map(|p| (d.id, p)));
                 if ui
                     .add_enabled(
-                        has_doc,
-                        egui::Button::new("Save As...").shortcut_text("Ctrl+S"),
+                        save_target.is_some(),
+                        egui::Button::new("Save").shortcut_text("Ctrl+S"),
                     )
+                    .on_hover_text("Write the image again, with its current settings")
+                    .clicked()
+                {
+                    ui.close_menu();
+                    if let Some((id, p)) = save_target {
+                        let f = Format::from_path(
+                            &p,
+                            matches!(self.st.format, Format::Tiff16 | Format::Png16),
+                        );
+                        self.save_doc(id, p, f);
+                    }
+                }
+                if ui
+                    .add_enabled(has_doc, egui::Button::new("Save As..."))
                     .clicked()
                 {
                     ui.close_menu();
@@ -1583,15 +2019,102 @@ impl App {
         });
     }
 
+    /// Keep image windows in step with their settings: the active one follows the tool
+    /// palette; changed settings are re-rendered in the background (debounced).
+    fn pump_renders(&mut self, ctx: &egui::Context) {
+        let debounce = std::time::Duration::from_millis(180);
+        if let Target::Doc(id) = self.target {
+            let cur = self.current_edit();
+            if let Some(d) = self.docs.iter_mut().find(|d| d.id == id) {
+                if d.edit.as_ref() != Some(&cur) {
+                    d.edit = Some(cur);
+                    d.changed_at = Some(std::time::Instant::now());
+                }
+            }
+        }
+        for d in self.docs.iter_mut().filter(|d| d.open) {
+            let (Some(raw), Some(e)) = (&d.raw, &d.edit) else {
+                continue;
+            };
+            let s = docview::effective(e, false);
+            if d.sent.as_ref() == Some(&s) {
+                continue;
+            }
+            let quiet = d.changed_at.is_none_or(|t| t.elapsed() >= debounce);
+            if !quiet {
+                ctx.request_repaint_after(debounce);
+                continue;
+            }
+            d.gen += 1;
+            let _ = self.render_tx.send(docview::Job {
+                doc: d.id,
+                gen: d.gen,
+                raw: raw.clone(),
+                settings: s.clone(),
+            });
+            d.sent = Some(s);
+        }
+        let max_side = ctx.input(|i| i.max_texture_side).max(2048) as u32;
+        while let Ok(done) = self.render_rx.try_recv() {
+            let Some(d) = self.docs.iter_mut().find(|d| d.id == done.doc) else {
+                continue;
+            };
+            if done.gen != d.gen {
+                continue; // stale
+            }
+            let f = done
+                .img
+                .width
+                .max(done.img.height)
+                .div_ceil(max_side)
+                .max(1);
+            let shown = if f > 1 {
+                done.img.downsample(f)
+            } else {
+                done.img.clone()
+            };
+            d.tex = Some(ctx.load_texture(
+                format!("doc{}", d.id),
+                ColorImage::from_rgba_unmultiplied(
+                    [shown.width as usize, shown.height as usize],
+                    &shown.to_rgba8(),
+                ),
+                TextureOptions::LINEAR,
+            ));
+            d.tex_gen = done.gen;
+            if done.full {
+                d.full_gen = done.gen;
+                d.img = done.img;
+            }
+        }
+    }
+
     fn doc_windows(&mut self, ctx: &egui::Context, area: Rect) {
-        let mut close_all_closed = false;
+        const STEPS: [f32; 12] = [
+            0.0625,
+            0.125,
+            0.25,
+            1.0 / 3.0,
+            0.5,
+            2.0 / 3.0,
+            1.0,
+            1.5,
+            2.0,
+            3.0,
+            4.0,
+            8.0,
+        ];
+        let ppp = ctx.pixels_per_point();
+        let mut activate: Option<Target> = None;
+        let mut closed: Vec<u64> = vec![];
+        let target = self.target;
+        let pal = theme::pal();
         for (k, d) in self.docs.iter_mut().enumerate() {
             if !d.open {
-                close_all_closed = true;
                 continue;
             }
             if d.tex.is_none() {
-                let f = (d.img.width.max(d.img.height) / 1600).max(1);
+                let f = (d.img.width.max(d.img.height) / 4096).max(1);
                 let small = d.img.downsample(f);
                 d.tex = Some(ctx.load_texture(
                     format!("doc{}", d.id),
@@ -1603,63 +2126,219 @@ impl App {
                 ));
             }
             let tex = d.tex.clone().unwrap();
+            let editing = target == Target::Doc(d.id);
             let mut open = true;
-            let title = format!("{} @ {}%", d.title, (d.zoom.max(0.01) * 100.0).round());
-            egui::Window::new(title.clone())
-                .id(egui::Id::new(("doc", d.id)))
+            let title = format!(
+                "{}{}",
+                d.title,
+                if editing { "  \u{2022} editing" } else { "" }
+            );
+            let max = d.maximized;
+            let mut toggle_max = false;
+            let mut win = egui::Window::new(title.clone())
+                .id(egui::Id::new(("doc", d.id, max)))
                 .title_bar(false)
-                .default_pos(
+                .constrain_to(area);
+            if editing {
+                win = win.frame(
+                    egui::Frame::window(&ctx.style()).stroke(egui::Stroke::new(1.5, pal.accent)),
+                );
+            }
+            win = if max {
+                win.fixed_pos(area.min)
+                    .fixed_size(area.size() - Vec2::splat(18.0))
+                    .resizable(false)
+                    .movable(false)
+            } else {
+                win.default_pos(
                     area.min
                         + Vec2::new(40.0 + 24.0 * (k % 8) as f32, 40.0 + 24.0 * (k % 8) as f32),
                 )
                 .default_size({
                     let a = d.img.width as f32 / d.img.height.max(1) as f32;
-                    let h = 420.0f32.min(area.height() - 80.0);
-                    Vec2::new((h * a).clamp(200.0, area.width() - 80.0), h + 4.0)
+                    let h = 460.0f32.min(area.height() - 80.0);
+                    Vec2::new((h * a).clamp(320.0, area.width() - 80.0), h + 40.0)
                 })
-                .constrain_to(area)
                 .resizable(true)
-                .show(ctx, |ui| {
-                    if theme::title_bar(ui, &title, true) {
-                        open = false;
+            };
+            let resp = win.show(ctx, |ui| {
+                match theme::title_bar_ex(ui, &title, true, Some(max)) {
+                    theme::TitleAction::Close => open = false,
+                    theme::TitleAction::ToggleMaximize => toggle_max = true,
+                    theme::TitleAction::None => {}
+                }
+                let (iw, ih) = (d.img.width.max(1) as f32, d.img.height.max(1) as f32);
+                // scale that fits the image area (below the zoom bar)
+                let area0 = ui.available_size() - Vec2::new(0.0, 30.0);
+                let fit = ((area0.x - 4.0) / iw).min((area0.y - 4.0) / ih).max(0.01) * ppp;
+                // zoom bar
+                let mut zoom_to: Option<f32> = None;
+                ui.horizontal(|ui| {
+                    let cur = d.zoom;
+                    if ui
+                        .selectable_label(cur <= 0.0, "Fit")
+                        .on_hover_text("Fit in the window")
+                        .clicked()
+                    {
+                        d.zoom = 0.0;
                     }
-                    let avail = ui.available_size();
-                    let ts = tex.size_vec2();
-                    let fit = (avail.x / ts.x).min(avail.y / ts.y).max(0.01);
-                    let scale = if d.zoom <= 0.0 {
-                        fit
-                    } else {
-                        d.zoom * d.img.width as f32 / ts.x
-                    };
-                    d.zoom = scale * ts.x / d.img.width as f32;
-                    egui::ScrollArea::both().show(ui, |ui| {
-                        let r = ui.add(
-                            egui::Image::from_texture((tex.id(), ts * scale))
-                                .sense(egui::Sense::click()),
+                    if ui
+                        .selectable_label((cur - 1.0).abs() < 1e-3, "1:1")
+                        .on_hover_text("Actual pixels (100 %)")
+                        .clicked()
+                    {
+                        zoom_to = Some(1.0);
+                    }
+                    if theme::icon_button(
+                        ui,
+                        Icon::ZoomOut,
+                        22.0,
+                        true,
+                        false,
+                        "Zoom out (Ctrl+wheel)",
+                    )
+                    .clicked()
+                    {
+                        let z = if cur <= 0.0 { fit } else { cur };
+                        zoom_to = Some(
+                            STEPS
+                                .iter()
+                                .rev()
+                                .copied()
+                                .find(|&s| s < z - 1e-4)
+                                .unwrap_or(STEPS[0]),
                         );
-                        r.context_menu(|ui| {
-                            if ui.button("Zoom In").clicked() {
-                                d.zoom *= 1.5;
-                                ui.close_menu();
-                            }
-                            if ui.button("Zoom Out").clicked() {
-                                d.zoom /= 1.5;
-                                ui.close_menu();
-                            }
-                            if ui.button("Fit in Window").clicked() {
-                                d.zoom = 0.0;
-                                ui.close_menu();
-                            }
-                        });
+                    }
+                    if theme::icon_button(
+                        ui,
+                        Icon::ZoomIn,
+                        22.0,
+                        true,
+                        false,
+                        "Zoom in (Ctrl+wheel)",
+                    )
+                    .clicked()
+                    {
+                        let z = if cur <= 0.0 { fit } else { cur };
+                        zoom_to = Some(
+                            STEPS
+                                .iter()
+                                .copied()
+                                .find(|&s| s > z + 1e-4)
+                                .unwrap_or(STEPS[STEPS.len() - 1]),
+                        );
+                    }
+                    ui.label(
+                        egui::RichText::new(if cur <= 0.0 {
+                            "Fit".to_string()
+                        } else {
+                            format!("{:.0} %", cur * 100.0)
+                        })
+                        .color(pal.text_dim),
+                    );
+                    ui.separator();
+                    if d.raw.is_some() {
+                        if d.full_gen != d.gen || d.tex_gen != d.gen {
+                            ui.spinner();
+                            ui.label(egui::RichText::new("Processing...").color(pal.text_dim));
+                        } else if editing {
+                            ui.label(
+                                egui::RichText::new("Editing with the Tool Palette")
+                                    .color(pal.accent),
+                            );
+                        } else {
+                            ui.label(
+                                egui::RichText::new("Click to edit with the Tool Palette")
+                                    .color(pal.text_dim),
+                            );
+                        }
+                    } else {
+                        ui.label(
+                            egui::RichText::new("No raw scan: open a raw scan to re-process")
+                                .color(pal.text_dim),
+                        );
+                    }
+                });
+                let avail = ui.available_size();
+                // Ctrl+wheel zooms around the pointer
+                let hovered = ui.rect_contains_pointer(ui.available_rect_before_wrap());
+                if hovered {
+                    let (ctrl, dy) = ctx.input(|i| (i.modifiers.command, i.raw_scroll_delta.y));
+                    if ctrl && dy != 0.0 {
+                        let z = if d.zoom <= 0.0 { fit } else { d.zoom };
+                        zoom_to = Some(
+                            (z * if dy > 0.0 { 1.25 } else { 0.8 })
+                                .clamp(STEPS[0], STEPS[STEPS.len() - 1]),
+                        );
+                        ctx.input_mut(|i| i.raw_scroll_delta = Vec2::ZERO);
+                    }
+                }
+                let old = if d.zoom <= 0.0 { fit } else { d.zoom };
+                if let Some(z) = zoom_to {
+                    // keep the centre of the view where it is
+                    let view = avail;
+                    let centre = (d.scroll + view / 2.0) / (old / ppp);
+                    d.zoom = z;
+                    d.scroll = (centre * (z / ppp) - view / 2.0).max(Vec2::ZERO);
+                }
+                let z = if d.zoom <= 0.0 { fit } else { d.zoom };
+                let size = Vec2::new(iw, ih) * (z / ppp);
+                let mut sa = egui::ScrollArea::both().auto_shrink([false, false]);
+                if zoom_to.is_some() {
+                    sa = sa.scroll_offset(d.scroll);
+                }
+                let out = sa.show(ui, |ui| {
+                    let pad = ((ui.available_size() - size) / 2.0).max(Vec2::ZERO);
+                    ui.add_space(pad.y);
+                    ui.horizontal(|ui| {
+                        ui.add_space(pad.x);
+                        let r = ui.add(
+                            egui::Image::from_texture((tex.id(), size))
+                                .sense(egui::Sense::click_and_drag()),
+                        );
+                        if r.dragged() {
+                            d.scroll -= r.drag_delta();
+                        }
                     });
                 });
+                d.scroll = out.state.offset;
+            });
+            if let Some(ir) = resp {
+                let pressed = ctx.input(|i| {
+                    if i.pointer.primary_pressed() {
+                        i.pointer.press_origin()
+                    } else {
+                        None
+                    }
+                });
+                if let Some(p) = pressed {
+                    if ir.response.rect.contains(p)
+                        && ctx.layer_id_at(p) == Some(ir.response.layer_id)
+                    {
+                        activate = Some(Target::Doc(d.id));
+                    }
+                }
+            }
+            if toggle_max {
+                d.maximized = !d.maximized;
+                d.zoom = 0.0;
+            }
             if !open {
+                closed.push(d.id);
+            }
+        }
+        if let Some(t) = activate {
+            self.activate(t);
+        }
+        for id in closed {
+            if self.target == Target::Doc(id) {
+                self.activate(Target::Scan);
+            }
+            if let Some(d) = self.docs.iter_mut().find(|d| d.id == id) {
                 d.open = false;
             }
         }
-        if close_all_closed {
-            self.docs.retain(|d| d.open);
-        }
+        self.docs.retain(|d| d.open);
     }
 }
 
@@ -1669,6 +2348,16 @@ fn sep(ui: &mut egui::Ui) {
         [r.center_top(), r.center_bottom()],
         egui::Stroke::new(1.0, theme::pal().border),
     );
+}
+
+/// Rotation of the strip vignettes: always landscape (the LS-40 reads 35 mm frames
+/// upright), keeping the user's choice of which way when it is already landscape.
+pub fn strip_rotation(rotate: u8) -> u8 {
+    if rotate % 2 == 1 {
+        rotate % 4
+    } else {
+        (rotate + 3) % 4
+    }
 }
 
 pub fn ext_of(f: Format) -> &'static str {
@@ -1735,7 +2424,7 @@ fn gamma_adjust(img: &RawImage, gamma: f32) -> RawImage {
 
 impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        let json = settings::to_json(&self.st);
+        let json = settings::to_json(&self.settings_for_save());
         if json != self.saved_json {
             settings::save_json(&json);
         }
@@ -1747,6 +2436,9 @@ impl eframe::App for App {
             self.proc_dirty = true;
         }
         self.handle_events(ctx);
+        self.poll_holder(ctx);
+        self.run_auto_overview();
+        self.pump_renders(ctx);
         self.autosave(ctx, false);
         if !self.script.is_empty() {
             self.run_script(ctx);

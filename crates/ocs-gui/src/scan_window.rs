@@ -10,67 +10,109 @@ use eframe::egui::{
 use ocs_core::process::{self, DustMode};
 
 use crate::app::{disp_to_src, src_to_disp, App, Crop, Cursor, PreviewTab};
+use crate::crop;
 use crate::settings::FilmKind;
 use crate::theme::{self, Dir, Icon};
 
 const CONTROL_W: f32 = 164.0;
+/// Height of the frame position editor under the vignettes.
+const EDITOR_H: f32 = 112.0;
 
 impl App {
     pub fn scan_window(&mut self, ctx: &egui::Context, area: Rect) {
         let title = self.device.as_ref().map(|d| d.title()).unwrap_or_default();
         let mut open = self.scan_window_open;
-        let frame = egui::Frame::window(&ctx.style())
+        let mut frame = egui::Frame::window(&ctx.style())
             .fill(theme::pal().panel)
             .inner_margin(egui::Margin::same(8));
-        egui::Window::new(title.clone())
-            .id(egui::Id::new("scan_window"))
+        if self.target == crate::app::Target::Scan && self.docs.iter().any(|d| d.edit.is_some()) {
+            frame = frame.stroke(Stroke::new(1.5, theme::pal().accent));
+        }
+        let max = self.scan_maximized;
+        let mut toggle_max = false;
+        // a maximized window has its own id, so that restoring brings back the old geometry
+        let mut win = egui::Window::new(title.clone())
+            .id(egui::Id::new(if max {
+                "scan_window_max"
+            } else {
+                "scan_window"
+            }))
             .title_bar(false)
             .frame(frame)
-            .default_pos(area.min + Vec2::new(268.0, 12.0))
-            .default_size(Vec2::new(
-                (area.width() - 268.0 - 360.0).clamp(600.0, 880.0),
-                (area.height() - 30.0).clamp(600.0, 700.0),
-            ))
-            .min_size(Vec2::new(600.0, 600.0))
             .constrain_to(area)
-            .resizable(true)
-            .collapsible(false)
-            .show(ctx, |ui| {
-                if theme::title_bar(ui, &title, true) {
-                    open = false;
-                }
-                self.help_text.clear();
-                let total = ui.available_rect_before_wrap();
-                let status_h = 18.0;
-                let body = Rect::from_min_max(
-                    total.min,
-                    Pos2::new(total.max.x, total.max.y - status_h - 4.0),
-                );
-                let control = Rect::from_min_size(body.min, Vec2::new(CONTROL_W, body.height()));
-                let preview =
-                    Rect::from_min_max(Pos2::new(control.max.x + 8.0, body.min.y), body.max);
-                ui.allocate_rect(total, Sense::hover());
-                self.control_area(
-                    &mut ui.new_child(egui::UiBuilder::new().max_rect(control)),
-                    control,
-                );
-                self.preview_panel(
-                    &mut ui.new_child(egui::UiBuilder::new().max_rect(preview)),
-                    preview,
-                    ctx,
-                );
-                let status =
-                    Rect::from_min_max(Pos2::new(total.min.x, total.max.y - status_h), total.max);
-                let p = ui.painter();
-                p.text(
-                    status.left_center() + Vec2::new(2.0, 1.0),
-                    Align2::LEFT_CENTER,
-                    &self.help_text,
-                    FontId::proportional(11.5),
-                    theme::pal().text_dim,
-                );
-            });
+            .collapsible(false);
+        win = if max {
+            // leave the tool palette's column free while it is open
+            let gap = if self.palette_open { 346.0 } else { 0.0 };
+            win.fixed_pos(area.min)
+                .fixed_size(area.size() - Vec2::new(18.0 + gap, 18.0))
+                .resizable(false)
+                .movable(false)
+        } else {
+            win.default_pos(area.min + Vec2::new(268.0, 12.0))
+                .default_size(Vec2::new(
+                    (area.width() - 268.0 - 360.0).clamp(600.0, 880.0),
+                    (area.height() - 30.0).clamp(600.0, 700.0),
+                ))
+                .min_size(Vec2::new(600.0, 600.0))
+                .resizable(true)
+        };
+        let shown = win.show(ctx, |ui| {
+            match theme::title_bar_ex(ui, &title, true, Some(max)) {
+                theme::TitleAction::Close => open = false,
+                theme::TitleAction::ToggleMaximize => toggle_max = true,
+                theme::TitleAction::None => {}
+            }
+            self.help_text.clear();
+            let total = ui.available_rect_before_wrap();
+            let status_h = 18.0;
+            let body = Rect::from_min_max(
+                total.min,
+                Pos2::new(total.max.x, total.max.y - status_h - 4.0),
+            );
+            let control = Rect::from_min_size(body.min, Vec2::new(CONTROL_W, body.height()));
+            let preview = Rect::from_min_max(Pos2::new(control.max.x + 8.0, body.min.y), body.max);
+            ui.allocate_rect(total, Sense::hover());
+            self.control_area(
+                &mut ui.new_child(egui::UiBuilder::new().max_rect(control)),
+                control,
+            );
+            self.preview_panel(
+                &mut ui.new_child(egui::UiBuilder::new().max_rect(preview)),
+                preview,
+                ctx,
+            );
+            let status =
+                Rect::from_min_max(Pos2::new(total.min.x, total.max.y - status_h), total.max);
+            let p = ui.painter();
+            p.text(
+                status.left_center() + Vec2::new(2.0, 1.0),
+                Align2::LEFT_CENTER,
+                &self.help_text,
+                FontId::proportional(11.5),
+                theme::pal().text_dim,
+            );
+        });
         self.scan_window_open = open;
+        // a click in the scan window makes it the window edited by the tool palette
+        if let Some(ir) = shown {
+            let pressed = ctx.input(|i| {
+                if i.pointer.primary_pressed() {
+                    i.pointer.press_origin()
+                } else {
+                    None
+                }
+            });
+            if let Some(p) = pressed {
+                if ir.response.rect.contains(p) && ctx.layer_id_at(p) == Some(ir.response.layer_id)
+                {
+                    self.activate(crate::app::Target::Scan);
+                }
+            }
+        }
+        if toggle_max {
+            self.scan_maximized = !self.scan_maximized;
+        }
     }
 
     fn hint(&mut self, r: &egui::Response, text: &str) {
@@ -310,6 +352,14 @@ impl App {
             lines.push(("W:".into(), pw.to_string()));
             lines.push(("H:".into(), ph.to_string()));
             lines.push((
+                "Holder:".into(),
+                match self.holder_frames() {
+                    0 => "None".into(),
+                    1 => "Slide".into(),
+                    n => format!("{n} frames"),
+                },
+            ));
+            lines.push((
                 "File Size:".into(),
                 human_size(self.output_bytes(self.frame)),
             ));
@@ -537,7 +587,7 @@ impl App {
         p.rect_stroke(body, 10.0, Stroke::new(1.0, pl.border), StrokeKind::Inside);
         let mut inner = body.shrink(8.0);
         // thumbnail drawer handle
-        if self.strip_adapter() {
+        if self.device.is_some() {
             let tab = Rect::from_min_size(
                 Pos2::new(body.left() + 6.0, body.top() + 8.0),
                 Vec2::new(16.0, 64.0),
@@ -582,7 +632,17 @@ impl App {
             }
             inner.min.x = tab.right() + 6.0;
             if self.drawer_open {
-                let dh = if self.drawer_thumbs { 112.0 } else { 34.0 };
+                let dh = if !self.strip_adapter() {
+                    44.0
+                } else if self.drawer_thumbs {
+                    124.0
+                } else {
+                    38.0
+                } + if self.strip_edit && self.strip.is_some() {
+                    EDITOR_H
+                } else {
+                    0.0
+                };
                 let drawer = Rect::from_min_size(inner.min, Vec2::new(inner.width(), dh));
                 self.drawer(
                     &mut ui.new_child(egui::UiBuilder::new().max_rect(drawer)),
@@ -672,6 +732,48 @@ impl App {
                 (y - pv.v0) / (pv.v1 - pv.v0).max(1e-6),
             )
         };
+        // crop <-> display coordinates (rectangles stay rectangles under rotation/flip)
+        let crop_to_disp = |c: Crop| {
+            let (a0, b0) = img_from_frame(c.u0, c.v0);
+            let (a1, b1) = img_from_frame(c.u1, c.v1);
+            let a = src_to_disp(a0, b0, q, flip);
+            let b = src_to_disp(a1, b1, q, flip);
+            Rect::from_two_pos(Pos2::new(a.0, a.1), Pos2::new(b.0, b.1))
+        };
+        let disp_to_crop = |r: Rect| {
+            let a = disp_to_src(r.min.x, r.min.y, q, flip);
+            let b = disp_to_src(r.max.x, r.max.y, q, flip);
+            let (a, b) = (frame_from_img(a.0, a.1), frame_from_img(b.0, b.1));
+            Crop {
+                u0: a.0,
+                v0: a.1,
+                u1: b.0,
+                v1: b.1,
+            }
+            .norm()
+        };
+        // imposed ratio, in display units: k = ratio * displayed height / displayed width
+        let ratio_k = {
+            let (fw, fh) = self.frame_mm(self.frame);
+            let (fw, fh) = (fw as f32, fh as f32);
+            let (cw, ch) = ((pv.u1 - pv.u0) * fw, (pv.v1 - pv.v0) * fh);
+            let rot = q % 2 == 1;
+            let (wd, hd) = if rot { (ch, cw) } else { (cw, ch) };
+            let frame_ratio = if rot { fh / fw } else { fw / fh };
+            let c = &self.st.crop;
+            c.aspect
+                .ratio(frame_ratio, c.aspect_custom, c.portrait)
+                .map(|r| r * hd / wd.max(1e-6))
+        };
+        if std::mem::take(&mut self.crop_aspect_dirty) {
+            if let Some(k) = ratio_k {
+                let cur = self.crops.get(&self.frame).copied().map(crop_to_disp);
+                let r = cur
+                    .map(|r| crop::fit_ratio(r, k))
+                    .unwrap_or_else(|| crop::largest(k));
+                self.crops.insert(self.frame, disp_to_crop(r));
+            }
+        }
         if let Some(h) = resp.hover_pos() {
             let (u, w) = to_norm(h);
             let (sx, sy) = disp_to_src(u, w, q, flip);
@@ -704,31 +806,49 @@ impl App {
         } else {
             match self.cursor {
                 Cursor::Select => {
+                    // the marquee in display coordinates, and on screen
+                    let cur = self.crops.get(&self.frame).copied().map(crop_to_disp);
+                    let on_screen = cur.map(|r| {
+                        Rect::from_two_pos(from_norm(r.min.x, r.min.y), from_norm(r.max.x, r.max.y))
+                    });
+                    let grip_under = |h: Pos2| {
+                        on_screen
+                            .and_then(|sr| crop::grip_at(sr, h, 7.0))
+                            .unwrap_or(crop::Grip::New)
+                    };
+                    if let Some(h) = resp.hover_pos() {
+                        let g = self.crop_drag.map(|d| d.0).unwrap_or_else(|| grip_under(h));
+                        ctx.set_cursor_icon(g.cursor());
+                        if g != crop::Grip::New {
+                            self.help_text = "Drag the handles to resize the crop, drag inside it to move it; double-click outside to clear it.".into();
+                        }
+                    }
                     if resp.drag_started() {
-                        if let Some(h) = resp.interact_pointer_pos() {
-                            self.drag_start = Some(to_norm(h));
+                        // where the button went down, not where the pointer is now: a fast
+                        // drag has already left the handle when the drag is recognised
+                        let origin = ui
+                            .input(|i| i.pointer.press_origin())
+                            .or(resp.interact_pointer_pos());
+                        if let Some(h) = origin {
+                            let (u, w) = to_norm(h);
+                            self.crop_drag = Some((
+                                grip_under(h),
+                                cur.unwrap_or(Rect::NOTHING),
+                                Pos2::new(u, w),
+                            ));
                         }
                     }
                     if resp.dragged() {
-                        if let (Some(s), Some(h)) = (self.drag_start, resp.interact_pointer_pos()) {
-                            let e = to_norm(h);
-                            let a = disp_to_src(s.0, s.1, q, flip);
-                            let b = disp_to_src(e.0, e.1, q, flip);
-                            let (a, b) = (frame_from_img(a.0, a.1), frame_from_img(b.0, b.1));
-                            self.crops.insert(
-                                self.frame,
-                                Crop {
-                                    u0: a.0,
-                                    v0: a.1,
-                                    u1: b.0,
-                                    v1: b.1,
-                                }
-                                .norm(),
-                            );
+                        if let (Some((g, start, from)), Some(h)) =
+                            (self.crop_drag, resp.interact_pointer_pos())
+                        {
+                            let (u, w) = to_norm(h);
+                            let r = crop::drag(g, start, from, Pos2::new(u, w), ratio_k);
+                            self.crops.insert(self.frame, disp_to_crop(r));
                         }
                     }
                     if resp.drag_stopped() {
-                        self.drag_start = None;
+                        self.crop_drag = None;
                         if let Some(c) = self.crops.get(&self.frame) {
                             if (c.u1 - c.u0) < 0.02 || (c.v1 - c.v0) < 0.02 {
                                 self.crops.remove(&self.frame);
@@ -736,7 +856,12 @@ impl App {
                         }
                     }
                     if resp.double_clicked() {
-                        self.crops.remove(&self.frame);
+                        let outside = resp
+                            .interact_pointer_pos()
+                            .is_some_and(|h| grip_under(h) == crop::Grip::New);
+                        if outside {
+                            self.crops.remove(&self.frame);
+                        }
                     }
                 }
                 Cursor::Hand => {
@@ -855,17 +980,36 @@ impl App {
             ) {
                 painter.add(seg);
             }
-            for corner in [
+            // resize handles: corners and edge midpoints
+            let pl = theme::pal();
+            for hpt in [
                 r.left_top(),
                 r.right_top(),
                 r.left_bottom(),
                 r.right_bottom(),
+                r.center_top(),
+                r.center_bottom(),
+                r.left_center(),
+                r.right_center(),
             ] {
-                painter.rect_filled(
-                    Rect::from_center_size(corner, Vec2::splat(5.0)),
-                    0.0,
-                    Color32::WHITE,
-                );
+                let hr = Rect::from_center_size(hpt, Vec2::splat(9.0));
+                painter.rect_filled(hr, 2.0, Color32::WHITE);
+                painter.rect_stroke(hr, 2.0, Stroke::new(1.5, pl.accent), StrokeKind::Inside);
+            }
+            // rule-of-thirds guides while adjusting
+            if self.crop_drag.is_some() {
+                for t in [1.0 / 3.0, 2.0 / 3.0] {
+                    let x = r.left() + t * r.width();
+                    let y = r.top() + t * r.height();
+                    painter.line_segment(
+                        [Pos2::new(x, r.top()), Pos2::new(x, r.bottom())],
+                        Stroke::new(1.0, Color32::from_white_alpha(90)),
+                    );
+                    painter.line_segment(
+                        [Pos2::new(r.left(), y), Pos2::new(r.right(), y)],
+                        Stroke::new(1.0, Color32::from_white_alpha(90)),
+                    );
+                }
             }
         }
         // focus point
@@ -1045,8 +1189,43 @@ impl App {
         let p = ui.painter().clone();
         let pl = theme::pal();
         p.rect_filled(rect, 8.0, pl.canvas);
-        // refresh thumbnail textures
-        let s = self.preview_settings(self.tab == PreviewTab::Natural);
+        // no strip holder: say what the scanner sees instead of an empty strip
+        if !self.strip_adapter() {
+            let frames = self.holder_frames();
+            let mut ui =
+                ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(Vec2::new(12.0, 6.0))));
+            ui.horizontal_centered(|ui| {
+                let (icon, msg) = if frames == 0 {
+                    (
+                        Icon::Warning,
+                        "No film holder detected: insert the SA-21 strip holder.",
+                    )
+                } else {
+                    (
+                        Icon::Thumbnails,
+                        "Slide mount: one frame. Use the SA-21 for film strips.",
+                    )
+                };
+                let (r, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
+                theme::icon(ui.painter(), r, icon, pl.text_dim);
+                ui.label(egui::RichText::new(msg).color(pl.text_dim));
+                if ui
+                    .add_enabled(self.ready(), egui::Button::new("Rescan"))
+                    .on_hover_text("Check the film holder again")
+                    .clicked()
+                {
+                    let _ = self.tx.send(crate::worker::Cmd::Poll);
+                }
+            });
+            return;
+        }
+        // vignettes are always landscape, like Nikon Scan's strip
+        let mut s = self.preview_settings(false);
+        s.rotate = crate::app::strip_rotation(self.st.proc.rotate);
+        s.dust = ocs_core::process::DustMode::Off;
+        s.unscratch = 0.0;
+        s.despot = false;
+        s.grain = 0.0;
         for (f, t) in self.thumbs.iter_mut() {
             if t.dirty || t.tex.is_none() {
                 let (img, _) = process::process(&t.raw, &s);
@@ -1061,68 +1240,110 @@ impl App {
                 t.dirty = false;
             }
         }
-        let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink(5.0)));
-        let mut clicked: Option<(u32, egui::Modifiers)> = None;
-        ui.horizontal(|ui| {
-            let r = theme::icon_button(ui, Icon::Thumbnails, 24.0, true, true, "View Thumbnails");
-            if self.drawer_thumbs {
-                ui.painter().rect_stroke(r.rect, theme::RADIUS, Stroke::new(1.5, pl.accent), StrokeKind::Inside);
-            }
-            if r.clicked() {
-                self.drawer_thumbs = !self.drawer_thumbs;
-                if self.drawer_thumbs && self.thumbs.is_empty() {
-                    self.do_thumbnails();
+        let editor_h = if self.strip_edit && self.strip.is_some() {
+            EDITOR_H
+        } else {
+            0.0
+        };
+        let top = Rect::from_min_max(rect.min, Pos2::new(rect.max.x, rect.max.y - editor_h));
+        let mut ui2 = ui.new_child(egui::UiBuilder::new().max_rect(top.shrink(5.0)));
+        let mut clicked: Option<(u32, egui::Modifiers, bool)> = None;
+        // landscape proportions of a frame
+        let frame_aspect = {
+            let a = self
+                .caps()
+                .map(|c| c.boundary_x as f32 / c.boundary_y.max(1) as f32)
+                .unwrap_or(0.66);
+            a.max(1.0 / a)
+        };
+        let ready = self.ready();
+        let has_strip = self.strip.is_some();
+        ui2.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 5.0;
+                let r = theme::icon_button(ui, Icon::Thumbnails, 24.0, true, true, if self.drawer_thumbs { "Show frame numbers" } else { "Show thumbnails" });
+                if self.drawer_thumbs {
+                    ui.painter().rect_stroke(r.rect, theme::RADIUS, Stroke::new(1.5, pl.accent), StrokeKind::Inside);
                 }
-            }
-            if r.hovered() {
-                self.help_text = "Show the frames as thumbnails (scans them if needed) or as frame numbers.".into();
-            }
+                if r.clicked() {
+                    self.drawer_thumbs = !self.drawer_thumbs;
+                }
+                let r = ui.add_enabled(ready, egui::Button::new(egui::RichText::new("Reload").size(11.0)).min_size(Vec2::new(54.0, 20.0)));
+                if r.hovered() {
+                    self.help_text = "Scan the whole strip at low resolution, find the frames and make the vignettes.".into();
+                }
+                if r.clicked() {
+                    self.do_detect();
+                }
+                let r = ui.add_enabled(has_strip, egui::Button::new(egui::RichText::new("Positions").size(11.0)).selected(self.strip_edit).min_size(Vec2::new(54.0, 20.0)));
+                if r.hovered() {
+                    self.help_text = "Adjust where each frame is scanned on the strip (drag the frames).".into();
+                }
+                if r.clicked() {
+                    self.strip_edit = !self.strip_edit;
+                }
+            });
             ui.add_space(4.0);
             egui::ScrollArea::horizontal().show(ui, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_top(|ui| {
                     for f in 1..=self.n_frames() {
                         let sel = self.selected.contains(&f) || (self.selected.is_empty() && f == self.frame);
                         let r = if self.drawer_thumbs {
-                            let h = rect.height() - 14.0;
-                            let (r, resp) = ui.allocate_exact_size(Vec2::new(h * 0.68 + 8.0, h), Sense::click());
+                            let h = top.height() - 22.0; // room for the scroll bar
+                            let img_h = h - 25.0;
+                            let tex = self.thumbs.get(&f).and_then(|t| t.tex.clone());
+                            let aspect = tex.as_ref().map(|t| t.size_vec2().x / t.size_vec2().y.max(1.0)).unwrap_or(frame_aspect);
+                            let (r, resp) = ui.allocate_exact_size(Vec2::new(img_h * aspect + 10.0, h), Sense::click());
                             let pp = ui.painter_at(r.expand(1.0));
                             pp.rect_filled(r, 6.0, if resp.hovered() { pl.surface2 } else { pl.surface });
                             if sel {
                                 pp.rect_stroke(r, 6.0, Stroke::new(2.0, pl.accent), StrokeKind::Inside);
                             }
-                            let inner = r.shrink(5.0);
-                            match self.thumbs.get(&f).and_then(|t| t.tex.clone()) {
+                            let ir = Rect::from_min_size(r.min + Vec2::new(5.0, 5.0), Vec2::new(img_h * aspect, img_h));
+                            match tex {
                                 Some(tex) => {
-                                    let ts = tex.size_vec2();
-                                    let s = (inner.width() / ts.x).min((inner.height() - 12.0) / ts.y);
-                                    let ir = Rect::from_center_size(Pos2::new(inner.center().x, inner.top() + (inner.height() - 12.0) / 2.0), ts * s);
                                     pp.image(tex.id(), ir, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
                                 }
                                 None => {
-                                    pp.rect_filled(Rect::from_min_max(inner.min, Pos2::new(inner.max.x, inner.max.y - 12.0)), 4.0, pl.canvas);
+                                    pp.rect_filled(ir, 4.0, pl.canvas);
+                                    pp.text(ir.center(), Align2::CENTER_CENTER, f.to_string(), FontId::proportional(22.0), pl.disabled);
                                 }
                             }
-                            pp.text(Pos2::new(inner.center().x, inner.bottom() - 4.0), Align2::CENTER_CENTER, f.to_string(), FontId::proportional(10.5), if sel { pl.accent } else { pl.text_dim });
+                            pp.text(Pos2::new(r.center().x, r.bottom() - 9.0), Align2::CENTER_CENTER, f.to_string(), FontId::proportional(11.5), if sel { pl.accent } else { pl.text_dim });
+                            if self.real_previews.contains(&f) {
+                                // this frame has a preview in the session cache
+                                pp.circle_filled(Pos2::new(r.right() - 9.0, r.bottom() - 9.0), 3.5, pl.accent);
+                            }
                             resp
                         } else {
-                            let (r, resp) = ui.allocate_exact_size(Vec2::new(26.0, 24.0), Sense::click());
+                            let (r, resp) = ui.allocate_exact_size(Vec2::new(30.0, 26.0), Sense::click());
                             let pp = ui.painter_at(r);
                             pp.rect_filled(r, 6.0, if sel { pl.accent } else if resp.hovered() { pl.surface2 } else { pl.surface });
-                            pp.text(r.center(), Align2::CENTER_CENTER, f.to_string(), FontId::proportional(12.0), if sel { pl.on_accent } else { pl.text });
+                            pp.text(r.center(), Align2::CENTER_CENTER, f.to_string(), FontId::proportional(12.5), if sel { pl.on_accent } else { pl.text });
                             resp
                         };
-                        if r.clicked() {
-                            clicked = Some((f, ui.input(|i| i.modifiers)));
+                        if r.double_clicked() {
+                            clicked = Some((f, ui.input(|i| i.modifiers), true));
+                        } else if r.clicked() {
+                            clicked = Some((f, ui.input(|i| i.modifiers), false));
                         }
                         if r.hovered() {
-                            self.help_text = "Click to select a frame; Ctrl+click to add it, Shift+click to select a range.".into();
+                            self.help_text = "Click to select a frame (Ctrl: add, Shift: range); double-click to preview it.".into();
                         }
                     }
                 });
             });
         });
-        if let Some((f, m)) = clicked {
-            if m.command || m.ctrl {
+        if let Some((f, m, double)) = clicked {
+            if double {
+                // Nikon Scan: show the frame's preview, scanning it if it is not in the cache
+                self.selected = [f].into();
+                self.frame = f;
+                self.view = None;
+                if !self.real_previews.contains(&f) {
+                    self.do_preview();
+                }
+            } else if m.command || m.ctrl {
                 if !self.selected.insert(f) {
                     self.selected.remove(&f);
                 }
@@ -1138,6 +1359,180 @@ impl App {
                 self.view = None;
             }
             self.proc_dirty = true;
+        }
+        if editor_h > 0.0 {
+            let er = Rect::from_min_max(Pos2::new(rect.min.x, rect.max.y - editor_h), rect.max);
+            self.strip_editor(
+                &mut ui.new_child(egui::UiBuilder::new().max_rect(er.shrink(5.0))),
+                er.shrink(5.0),
+                ctx,
+            );
+        }
+    }
+
+    /// Frame position editor: the whole strip overview with the frames drawn on it. Drag a
+    /// frame (or use the arrows) to move it along the film; frame 1 moves them all.
+    fn strip_editor(&mut self, ui: &mut Ui, _rect: Rect, ctx: &egui::Context) {
+        let pl = theme::pal();
+        let mut s = self.preview_settings(false);
+        s.rotate = 3; // strip from left to right
+        s.flip = false;
+        s.dust = ocs_core::process::DustMode::Off;
+        s.unscratch = 0.0;
+        s.despot = false;
+        s.grain = 0.0;
+        let positions = self.strip_positions();
+        let Some(strip) = self.strip.as_mut() else {
+            return;
+        };
+        if strip.tex.is_none() {
+            let (img, _) = process::process(&strip.overview, &s);
+            strip.tex = Some(ctx.load_texture(
+                "strip",
+                ColorImage::from_rgba_unmultiplied(
+                    [img.width as usize, img.height as usize],
+                    &img.to_rgba8(),
+                ),
+                TextureOptions::LINEAR,
+            ));
+        }
+        let tex = strip.tex.clone().unwrap();
+        let len_mm = strip.overview.height as f64 / strip.overview.res_y.max(1) as f64 * 25.4;
+        let sel = self.frame;
+        let cur_off = |app: &App, f: u32| {
+            if f <= 1 {
+                app.st.offset_mm
+            } else {
+                app.frame_offsets.get(&f).copied().unwrap_or(0.0)
+            }
+        };
+        // controls
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(format!("Frame {sel}")).strong());
+            let step = if ui.input(|i| i.modifiers.shift) {
+                1.0
+            } else {
+                0.1
+            };
+            if theme::icon_button(ui, Icon::RotateCcw, 20.0, true, false, "")
+                .on_hover_text("Move left (Shift: 1 mm)")
+                .clicked()
+            {
+                self.nudge_frame(sel, -step);
+            }
+            ui.label(egui::RichText::new(format!("{:+.1} mm", cur_off(self, sel))).monospace());
+            if theme::icon_button(ui, Icon::RotateCw, 20.0, true, false, "")
+                .on_hover_text("Move right (Shift: 1 mm)")
+                .clicked()
+            {
+                self.nudge_frame(sel, step);
+            }
+            if ui
+                .small_button("Reset")
+                .on_hover_text("Back to the detected position")
+                .clicked()
+            {
+                let o = cur_off(self, sel);
+                self.nudge_frame(sel, -o);
+            }
+            ui.label(
+                egui::RichText::new(if sel <= 1 {
+                    "frame 1 moves all the frames"
+                } else {
+                    "moves this frame only"
+                })
+                .small()
+                .color(pl.text_dim),
+            );
+        });
+        let avail = ui.available_rect_before_wrap();
+        let ts = tex.size_vec2();
+        let k = (avail.width() / ts.x).min(avail.height() / ts.y);
+        let srect = Rect::from_min_size(avail.min, ts * k);
+        let resp = ui.allocate_rect(srect, Sense::click_and_drag());
+        let p = ui.painter_at(srect.expand(2.0));
+        p.image(
+            tex.id(),
+            srect,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
+        let x_of = |mm: f64| srect.left() + (mm / len_mm) as f32 * srect.width();
+        let mut frame_rects = vec![];
+        for (i, (y0, y1)) in positions.iter().enumerate() {
+            let f = i as u32 + 1;
+            let r = Rect::from_min_max(
+                Pos2::new(x_of(*y0), srect.top()),
+                Pos2::new(x_of(*y1), srect.bottom()),
+            );
+            let on = f == sel;
+            p.rect_stroke(
+                r,
+                2.0,
+                Stroke::new(
+                    if on { 2.0 } else { 1.0 },
+                    if on {
+                        pl.accent
+                    } else {
+                        Color32::from_white_alpha(170)
+                    },
+                ),
+                StrokeKind::Inside,
+            );
+            p.text(
+                r.left_top() + Vec2::new(4.0, 2.0),
+                Align2::LEFT_TOP,
+                f.to_string(),
+                FontId::proportional(11.0),
+                if on { pl.accent } else { Color32::WHITE },
+            );
+            frame_rects.push((f, r));
+        }
+        let frame_at = |x: f32| {
+            frame_rects
+                .iter()
+                .find(|(_, r)| x >= r.left() && x <= r.right())
+                .map(|(f, _)| *f)
+        };
+        if let Some(h) = resp.hover_pos() {
+            ctx.set_cursor_icon(if frame_at(h.x).is_some() {
+                egui::CursorIcon::ResizeHorizontal
+            } else {
+                egui::CursorIcon::Default
+            });
+            self.help_text =
+                "Drag a frame to move it along the film; frame 1 moves them all.".into();
+        }
+        if resp.clicked() {
+            if let Some(f) = resp.interact_pointer_pos().and_then(|h| frame_at(h.x)) {
+                self.frame = f;
+                self.selected = [f].into();
+                self.proc_dirty = true;
+            }
+        }
+        if resp.drag_started() {
+            let origin = ui
+                .input(|i| i.pointer.press_origin())
+                .or(resp.interact_pointer_pos());
+            if let Some(h) = origin {
+                if let Some(f) = frame_at(h.x) {
+                    self.frame = f;
+                    self.selected = [f].into();
+                    self.strip_drag = Some((f, cur_off(self, f), h.x));
+                }
+            }
+        }
+        if resp.dragged() {
+            if let (Some((f, start, x0)), Some(h)) = (self.strip_drag, resp.interact_pointer_pos())
+            {
+                let mm = ((h.x - x0) / srect.width()) as f64 * len_mm;
+                let target = ((start + mm) * 10.0).round() / 10.0; // 0.1 mm steps
+                let now = cur_off(self, f);
+                self.nudge_frame(f, target - now);
+            }
+        }
+        if resp.drag_stopped() {
+            self.strip_drag = None;
         }
     }
 

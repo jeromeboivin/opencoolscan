@@ -171,6 +171,10 @@ impl App {
                                     }
                                 }
                                 ui.add_space(6.0);
+                                ui.label("Raw scans (unprocessed, to re-process without rescanning):");
+                                ui.add(egui::Label::new(egui::RichText::new(crate::settings::raw_cache_dir().display().to_string()).background_color(theme::pal().surface2)).truncate());
+                                ui.label(egui::RichText::new("Kept there unless \"Also save the raw scan\" saves them next to the images (File Saving Options). Reopen them with File > Open Raw Scan.").small().color(theme::pal().text_dim));
+                                ui.add_space(6.0);
                                 ui.label("Folder for Scanned Images:");
                                 ui.add(egui::Label::new(egui::RichText::new(self.st.out_dir.display().to_string()).background_color(theme::pal().surface2)).truncate());
                                 if ui.button("Change Location...").on_hover_text("Also in File Saving Options").clicked() {
@@ -229,7 +233,7 @@ impl App {
                                     ui.checkbox(&mut p.auto.preview_multiple, "Multiple image adaptor");
                                 });
                                 group(ui, "Thumbnail when film is inserted", |ui| {
-                                    ui.checkbox(&mut p.auto.thumbs_few, "Ten or fewer thumbnails");
+                                    ui.checkbox(&mut p.auto.thumbs_on_insert, "Ten or fewer thumbnails");
                                     ui.checkbox(&mut p.auto.thumbs_many, "More than ten thumbnails");
                                 });
                                 ui.label(egui::RichText::new("Applied when the scanner is connected with film already loaded.").small());
