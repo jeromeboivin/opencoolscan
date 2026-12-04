@@ -35,6 +35,8 @@ pub enum ClashChoice {
 pub enum NameFor {
     VirtualCopy,
     Snapshot,
+    /// File > Rename Scan.
+    Rename,
 }
 
 /// The File Info dialog's fields.
@@ -547,6 +549,17 @@ impl App {
             }
         }
         if ui
+            .add_enabled(is_doc, egui::Button::new("Rename Scan..."))
+            .on_hover_text("Rename the raw scan, its edits and its exports together")
+            .clicked()
+        {
+            ui.close_menu();
+            if let Some((id, _)) = active {
+                let cur = self.doc_ref(id).map(|(s, _)| stem(&s)).unwrap_or_default();
+                self.dlg.name_prompt = Some((NameFor::Rename, id, cur));
+            }
+        }
+        if ui
             .add_enabled(is_doc, egui::Button::new("Delete Scan..."))
             .on_hover_text("Move the raw scan, its edits and its exports to the Trash")
             .clicked()
@@ -684,6 +697,49 @@ impl App {
         }
     }
 
+    /// File > Rename Scan: rename the raw scan, its sidecar and its exports; every window
+    /// of the document follows.
+    pub fn rename_scan(&mut self, id: u64, name: &str) {
+        self.sync_active_edit();
+        let Some((sidecar, _)) = self.doc_ref(id) else {
+            return;
+        };
+        self.autosave_documents_now();
+        match library::rename_scan(&sidecar, name) {
+            Ok(new) => {
+                self.log
+                    .push(format!("{} renamed {}.", stem(&sidecar), stem(&new)));
+                // the renamed document, as written (file names and export paths)
+                match ocs_core::document::Document::load(&new) {
+                    Ok(doc) => {
+                        self.documents.remove(&sidecar);
+                        self.documents.insert(new.clone(), doc);
+                    }
+                    Err(e) => {
+                        self.dlg.message = Some(format!("Error reading {}: {e}", new.display()))
+                    }
+                }
+                for i in 0..self.docs.len() {
+                    if self.docs[i].sidecar.as_ref() != Some(&sidecar) {
+                        continue;
+                    }
+                    self.docs[i].sidecar = Some(new.clone());
+                    let copy = self.docs[i].copy.clone();
+                    let dir = new.parent().unwrap_or(Path::new("."));
+                    self.docs[i].path = self
+                        .documents
+                        .get(&new)
+                        .and_then(|d| d.last_export(&copy))
+                        .map(|x| library::normalize(&dir.join(&x.path)));
+                    if let Some(e) = self.docs[i].edit.clone() {
+                        self.docs[i].title = self.doc_title(&new, &copy, &e);
+                    }
+                }
+            }
+            Err(e) => self.dlg.message = Some(format!("Could not rename the scan: {e}")),
+        }
+    }
+
     fn delete_scan(&mut self, id: u64) {
         self.sync_active_edit();
         let Some((sidecar, _)) = self.doc_ref(id) else {
@@ -793,6 +849,7 @@ impl App {
             let title = match what {
                 NameFor::VirtualCopy => "New Virtual Copy",
                 NameFor::Snapshot => "New Snapshot",
+                NameFor::Rename => "Rename Scan",
             };
             let mut close: Option<bool> = None;
             modal_window(title, "name_prompt", area, Vec2::new(320.0, 90.0)).show(ctx, |ui| {
@@ -821,6 +878,7 @@ impl App {
                         match what {
                             NameFor::VirtualCopy => self.new_virtual_copy(id, &name),
                             NameFor::Snapshot => self.new_snapshot(id, &name),
+                            NameFor::Rename => self.rename_scan(id, &name),
                         }
                     }
                 }

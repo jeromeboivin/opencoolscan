@@ -1329,6 +1329,27 @@ impl App {
         });
         theme::etched(ui);
 
+        theme::label(ui, "Highlights");
+        let mut r = self.st.proc.highlight_recovery * 100.0;
+        if nslider(ui, "Recovery:", &mut r, 0.0..=100.0, 5.0, 0, "%", on) {
+            self.st.proc.highlight_recovery = r / 100.0;
+        }
+        let mut c = self.st.proc.highlight_clarity * 100.0;
+        if nslider(ui, "Clarity:", &mut c, 0.0..=100.0, 5.0, 0, "%", on) {
+            self.st.proc.highlight_clarity = c / 100.0;
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.add_space(20.0);
+            ui.label(
+                egui::RichText::new(
+                    "Recovery brings back what the rendering clips to white (a sky); Clarity shows its clouds and calms its grain. Darker tones are left as they are. Works on any scan.",
+                )
+                .small()
+                .color(pl.text_dim),
+            );
+        });
+        theme::etched(ui);
+
         theme::label(ui, "Dodge & Burn");
         let can_paint = on && editable;
         if !can_paint {

@@ -141,9 +141,27 @@ impl FilmRender {
     /// stops (dodge & burn), applied to the picture's linear light *before* the white
     /// point clips, so burning brings back what lies beyond white and the hue is kept.
     pub fn render(&self, src: &Planes, gain: f32, local: Option<&[f32]>) -> Planes {
+        self.render_ex(src, gain, local, false)
+    }
+
+    /// [`FilmRender::render`]; with `unclipped`, what lies beyond white is kept (values
+    /// above 1, display encoded), for highlight recovery.
+    pub fn render_ex(
+        &self,
+        src: &Planes,
+        gain: f32,
+        local: Option<&[f32]>,
+        unclipped: bool,
+    ) -> Planes {
         let nc = src.channels().min(3);
+        let enc = |v: f32| {
+            if unclipped {
+                encode_unclipped(v)
+            } else {
+                oetf_lut().encode(v)
+            }
+        };
         let (w, h) = (src.width, src.height);
-        let lut = oetf_lut();
         let mut out = Planes::new(w, h, nc);
         let ev_at = |i: usize| local.map_or(0.0, |m| m[i]);
         match self {
@@ -154,7 +172,7 @@ impl FilmRender {
                     o.par_iter_mut().enumerate().for_each(|(i, o)| {
                         let x = (s[i] * gain - lo) / r;
                         let e = ev_at(i);
-                        *o = lut.encode(if e != 0.0 { x * e.exp2() } else { x });
+                        *o = enc(if e != 0.0 { x * e.exp2() } else { x });
                     });
                 }
             }
@@ -170,10 +188,14 @@ impl FilmRender {
                     }
                     let t = (d - n.lo[c]) / n.range[c];
                     if e == 0.0 {
-                        t.clamp(0.0, 1.0)
+                        if unclipped {
+                            t.max(0.0)
+                        } else {
+                            t.clamp(0.0, 1.0)
+                        }
                     } else {
                         // to linear light (not clipped at white), expose, back
-                        lut.encode(srgb_eotf_unclipped(t.max(0.0)) * e.exp2())
+                        enc(srgb_eotf_unclipped(t.max(0.0)) * e.exp2())
                     }
                 };
                 if n.bw && nc == 3 {
@@ -196,6 +218,16 @@ impl FilmRender {
             }
         }
         out
+    }
+}
+
+/// [`srgb_oetf`] without the clip at 1 (values beyond white stay above 1).
+#[inline]
+pub fn encode_unclipped(v: f32) -> f32 {
+    if v <= 1.0 {
+        oetf_lut().encode(v)
+    } else {
+        1.055 * v.powf(1.0 / 2.4) - 0.055
     }
 }
 

@@ -483,13 +483,131 @@ pub fn embedded_xmp(path: &Path) -> Option<String> {
 
 /// The document an export was made from: its sidecar (when found, with the matching
 /// document ID) and the version (`""` = main version).
+///
+/// When the sidecar is no longer where the export says (the scan was renamed, or its
+/// files moved by hand), it is looked for by its document ID in the folder the link
+/// pointed into, the export's folder and the export folder's sub-folders.
 pub fn linked_document(export: &Path) -> Option<(PathBuf, String)> {
     let x = embedded_xmp(export)?;
     let (id, source, copy) = document::read_export_link(&x)?;
     let dir = export.parent().unwrap_or(Path::new("."));
     let sidecar = normalize(&dir.join(source));
-    let doc = Document::load(&sidecar).ok()?;
-    (doc.document_id == id).then_some((sidecar, copy))
+    if Document::load(&sidecar).is_ok_and(|d| d.document_id == id) {
+        return Some((sidecar, copy));
+    }
+    let mut dirs: Vec<PathBuf> = sidecar
+        .parent()
+        .map(Path::to_path_buf)
+        .into_iter()
+        .collect();
+    dirs.push(dir.to_path_buf());
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        let mut subs: Vec<PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+        subs.sort();
+        dirs.extend(subs);
+    }
+    find_by_document_id(&dirs, &id).map(|p| (p, copy))
+}
+
+/// The sidecar with this document ID in one of these folders.
+fn find_by_document_id(dirs: &[PathBuf], id: &str) -> Option<PathBuf> {
+    for d in dirs {
+        let Ok(rd) = std::fs::read_dir(d) else {
+            continue;
+        };
+        let mut found: Vec<PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("xmp")))
+            .collect();
+        found.sort();
+        for p in found {
+            // cheap test before parsing
+            let Ok(text) = std::fs::read_to_string(&p) else {
+                continue;
+            };
+            if !text.contains(id) {
+                continue;
+            }
+            if Document::from_xmp(&text).is_ok_and(|d| d.document_id == id) {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+/// Rename a scan: its DNGs, its sidecar, and the exports named after it (`scan001.tif`,
+/// `scan001-BW.jpg`; an export given another name keeps it), updating the file names
+/// the sidecar lists. Exports keep their link through the document ID (see
+/// [`linked_document`]). Returns the new sidecar. Nothing is renamed if a file of the
+/// new name exists; a failure half-way puts the files back.
+pub fn rename_scan(sidecar: &Path, new_stem: &str) -> Result<PathBuf> {
+    let new = new_stem.trim();
+    if new.is_empty() || new.starts_with('.') || sanitize(new) != new {
+        return Err(err(format!("\"{new}\" cannot be a file name")));
+    }
+    let old = stem_of(sidecar);
+    if new == old {
+        return Ok(sidecar.to_path_buf());
+    }
+    let dir = sidecar.parent().unwrap_or(Path::new(".")).to_path_buf();
+    let mut doc = Document::load(sidecar)?;
+    let mut moves: Vec<(PathBuf, PathBuf)> = vec![];
+    for x in doc.exposures.iter_mut() {
+        let name = dng_name(new, x.ev);
+        moves.push((dir.join(&x.file), dir.join(&name)));
+        x.file = name;
+    }
+    for x in doc.exports.iter_mut() {
+        let from = normalize(&dir.join(&x.path));
+        let ext = from
+            .extension()
+            .map(|e| e.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let ours = export_name(&old, &x.copy, &ext);
+        if from.file_name().and_then(|n| n.to_str()) != Some(ours.as_str()) {
+            continue; // named by the user: kept
+        }
+        let to = from.with_file_name(export_name(new, &x.copy, &ext));
+        x.path = rel_string(&relative(&dir, &to));
+        if !moves.iter().any(|(f, _)| *f == from) {
+            moves.push((from, to));
+        }
+    }
+    moves.retain(|(f, _)| f.exists());
+    let new_sidecar = sidecar_path(&dir, new);
+    if let Some(p) = moves
+        .iter()
+        .map(|(_, t)| t)
+        .chain(std::iter::once(&new_sidecar))
+        .find(|t| t.exists())
+    {
+        return Err(err(format!("{} already exists", p.display())));
+    }
+    let mut done: Vec<(PathBuf, PathBuf)> = vec![];
+    let undo = |done: &[(PathBuf, PathBuf)]| {
+        for (f, t) in done.iter().rev() {
+            let _ = std::fs::rename(t, f);
+        }
+    };
+    for (f, t) in &moves {
+        if let Err(e) = std::fs::rename(f, t) {
+            undo(&done);
+            return Err(e.into());
+        }
+        done.push((f.clone(), t.clone()));
+    }
+    if let Err(e) = doc.save(&new_sidecar) {
+        undo(&done);
+        return Err(e);
+    }
+    std::fs::remove_file(sidecar)?;
+    Ok(new_sidecar)
 }
 
 /// Every file of a document that exists: its DNGs, the sidecar, and the exports it
@@ -673,6 +791,106 @@ mod tests {
         let o = open_document(&sidecar).unwrap();
         assert_eq!(o.scan.ev, vec![-1.0, 0.0]);
         assert_eq!(o.warnings.len(), 1);
+    }
+
+    #[test]
+    fn renaming_a_scan_moves_every_file_and_keeps_the_links() {
+        let out = tmpdir("rename");
+        let raw = out.join("raw");
+        let s = scan(true, &[-1.5, 0.0, 1.5]);
+        let mut dev = Develop::default();
+        dev.proc.gamma = 1.25;
+        let (sidecar, mut doc) = save_scan(
+            &raw,
+            "scan001",
+            &s,
+            &info(),
+            &dev,
+            &Descriptive::default(),
+            None,
+        )
+        .unwrap();
+        doc.copies.push(crate::document::VirtualCopy {
+            name: "BW".into(),
+            develop: Develop::default(),
+            snapshots: vec![],
+        });
+        let img = render(&s, &doc.develop, false);
+        let main = out.join("scan001.tif");
+        let bw = out.join("scan001-BW.jpg");
+        let custom = out.join("beach.png");
+        export(
+            &mut doc,
+            &sidecar,
+            "",
+            &img,
+            &main,
+            Format::Tiff8,
+            95,
+            false,
+        )
+        .unwrap();
+        export(&mut doc, &sidecar, "BW", &img, &bw, Format::Jpeg, 90, false).unwrap();
+        export(
+            &mut doc,
+            &sidecar,
+            "",
+            &img,
+            &custom,
+            Format::Png8,
+            95,
+            false,
+        )
+        .unwrap();
+        doc.save(&sidecar).unwrap();
+
+        let new = rename_scan(&sidecar, "holiday").unwrap();
+        assert_eq!(new, raw.join("holiday.xmp"));
+        for gone in [&sidecar, &raw.join("scan001.dng"), &main, &bw] {
+            assert!(!gone.exists(), "{} still there", gone.display());
+        }
+        for f in ["holiday.dng", "holiday_ev-1.5.dng", "holiday_ev+1.5.dng"] {
+            assert!(raw.join(f).exists(), "{f}");
+        }
+        // the document opens with its pixels and settings
+        let o = open_document(&raw.join("holiday_ev+1.5.dng")).unwrap();
+        assert!(o.warnings.is_empty(), "{:?}", o.warnings);
+        assert_eq!(o.sidecar, new);
+        assert_eq!(o.doc.develop.proc.gamma, 1.25);
+        assert!(o.scan.exposures[0].data == s.exposures[0].data);
+        // exports follow the new name, except one the user named; all still link back
+        let mut paths: Vec<&str> = o.doc.exports.iter().map(|x| x.path.as_str()).collect();
+        paths.sort();
+        assert_eq!(
+            paths,
+            ["../beach.png", "../holiday-BW.jpg", "../holiday.tif"]
+        );
+        for (e, copy) in [
+            ("holiday.tif", ""),
+            ("holiday-BW.jpg", "BW"),
+            ("beach.png", ""),
+        ] {
+            assert_eq!(
+                linked_document(&out.join(e)),
+                Some((new.clone(), copy.to_string())),
+                "{e}"
+            );
+        }
+    }
+
+    #[test]
+    fn renaming_onto_an_existing_scan_is_refused() {
+        let out = tmpdir("rename-clash");
+        let raw = out.join("raw");
+        let s = scan(false, &[0.0]);
+        let d = Develop::default();
+        let m = Descriptive::default();
+        let (a, _) = save_scan(&raw, "a", &s, &info(), &d, &m, None).unwrap();
+        save_scan(&raw, "b", &s, &info(), &d, &m, None).unwrap();
+        assert!(rename_scan(&a, "b").is_err());
+        assert!(rename_scan(&a, "").is_err());
+        assert!(rename_scan(&a, "x/y").is_err());
+        assert!(raw.join("a.dng").exists() && raw.join("a.xmp").exists());
     }
 
     #[test]

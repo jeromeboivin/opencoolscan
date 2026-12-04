@@ -126,7 +126,8 @@ Roll12/raw/scan007.xmp          the edits, saved automatically
   keywords, film stock, roll and frame number.
 * When the files of a new scan already exist, OpenCoolScan asks once, before scanning:
   *Replace* (the old files go to the Trash) or *Keep Both* (next free names). **File →
-  Delete Scan…** moves a scan's raw files, edits and exports to the Trash.
+  Rename Scan…** renames a scan's raw files, edits and exports together (don't rename
+  them by hand); **File → Delete Scan…** moves them to the Trash.
 
 ### HDR scanning and dodge & burn
 
@@ -148,6 +149,11 @@ Roll12/raw/scan007.xmp          the edits, saved automatically
   `[` and `]` change the size, Ctrl+Z undoes a stroke, *Show painted areas* overlays the
   strokes. Strokes are kept with the image's settings and applied at full resolution when
   saving. Dodge & burn also works on single-exposure scans, without the extra range.
+* **Highlights** (same palette): *Recovery* brings back what the rendering clips to white
+  (the densest parts of a negative, typically a sky) under a smooth shoulder, leaving the
+  tones below untouched; *Clarity* then shows cloud-sized detail in the bright tones and
+  calms their grain. Both work on any scan: HDR scanning only helps when the scanner
+  itself clips or reaches its noise floor, which a normally exposed negative does not.
 * **Compare** in the image window's zoom bar shows a before/after split: drag the divider
   across the picture. On an HDR scan, the "before" side can be *HDR off* (the metered
   exposure alone, as a normal scan would give), *No dodge & burn*, or both.

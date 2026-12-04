@@ -365,6 +365,12 @@ struct ProcArgs {
     /// HDR scans: exposure fusion strength (0 = merged exposures rendered plainly, 1 = full).
     #[arg(long, default_value_t = 1.0)]
     hdr_fusion: f32,
+    /// Highlight recovery (0..1): bring back what the rendering clips to white.
+    #[arg(long, default_value_t = 0.0)]
+    highlight_recovery: f32,
+    /// Highlight clarity (0..1): cloud-sized local contrast in the bright tones, grain calmed.
+    #[arg(long, default_value_t = 0.0)]
+    highlight_clarity: f32,
     /// The input was inverted by the scanner (only for `process`/`split` of hw-negative scans).
     #[arg(long)]
     hw_inverted: bool,
@@ -422,6 +428,8 @@ impl ProcArgs {
             flip: self.flip,
             keep_ir: self.keep_ir,
             hdr_fusion: self.hdr_fusion,
+            highlight_recovery: self.highlight_recovery,
+            highlight_clarity: self.highlight_clarity,
             curve: Curve::default(),
             ..Default::default()
         }

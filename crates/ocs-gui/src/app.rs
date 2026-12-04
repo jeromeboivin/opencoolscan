@@ -1822,6 +1822,14 @@ impl App {
                 self.proc_dirty = true;
             }
             "fusion" => self.st.proc.hdr_fusion = arg.parse().unwrap_or(1.0),
+            "recovery" => {
+                self.st.proc.highlight_recovery = arg.parse().unwrap_or(0.0);
+                self.proc_dirty = true;
+            }
+            "clarity" => {
+                self.st.proc.highlight_clarity = arg.parse().unwrap_or(0.0);
+                self.proc_dirty = true;
+            }
             "brush" => self.brush_on = arg != "0",
             // pcompare=SPLIT (0..1) or pcompare=off: HDR before/after on the preview
             "pcompare" => {
@@ -1877,9 +1885,18 @@ impl App {
                 self.proc_dirty = true;
             }
             "export" => self.export_active(),
+            "rotate" => {
+                self.st.proc.rotate = arg.parse::<u8>().unwrap_or(0) % 4;
+                self.proc_dirty = true;
+            }
             "vcopy" => {
                 if let Some(id) = self.docs.last().map(|d| d.id) {
                     self.new_virtual_copy(id, arg);
+                }
+            }
+            "rename" => {
+                if let Some(id) = self.docs.last().map(|d| d.id) {
+                    self.rename_scan(id, arg);
                 }
             }
             "snapshot" => {
@@ -3143,13 +3160,15 @@ fn sep(ui: &mut egui::Ui) {
     );
 }
 
-/// Rotation of the strip vignettes: always landscape (the LS-40 reads 35 mm frames
-/// upright), keeping the user's choice of which way when it is already landscape.
+/// Rotation of the strip vignettes: always landscape, upright. The LS-40 reads 35 mm
+/// frames upright, turned a quarter clockwise: 270° brings them back. A landscape
+/// rotation the user chose (film inserted the other way) is kept; a portrait one (0° or
+/// 180°, set for one vertical picture) says nothing about the strip, so it is ignored.
 pub fn strip_rotation(rotate: u8) -> u8 {
     if rotate % 2 == 1 {
         rotate % 4
     } else {
-        (rotate + 3) % 4
+        3
     }
 }
 
@@ -3295,5 +3314,21 @@ impl eframe::App for App {
             self.progress_window(ctx, area);
         }
         self.dialogs(ctx, area);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::strip_rotation;
+
+    #[test]
+    fn vignettes_are_upright_landscape_whatever_the_preview_rotation() {
+        // a portrait rotation (set for a vertical picture) says nothing about which way
+        // the strip's landscape frames are upright: the scanner's own way (270°)
+        assert_eq!(strip_rotation(0), 3);
+        assert_eq!(strip_rotation(2), 3);
+        // a landscape rotation chosen by the user (film inserted the other way) is kept
+        assert_eq!(strip_rotation(1), 1);
+        assert_eq!(strip_rotation(3), 3);
     }
 }

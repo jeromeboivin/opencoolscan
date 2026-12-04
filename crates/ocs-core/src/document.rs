@@ -307,6 +307,8 @@ pub fn develop_el(name: &str, d: &Develop) -> Element {
     t("SharpenThreshold", num(p.sharpen_threshold));
     t("EnableLocal", boolean(en.local));
     t("HdrFusion", num(p.hdr_fusion));
+    t("HighlightRecovery", num(p.highlight_recovery));
+    t("HighlightClarity", num(p.highlight_clarity));
     t("Straighten", num(p.straighten));
     if let Some(c) = p.crop {
         t("Crop", nums(&c));
@@ -402,6 +404,8 @@ pub fn read_develop(e: &Element) -> Develop {
     f.f("SharpenRadius", &mut p.sharpen_radius);
     f.f("SharpenThreshold", &mut p.sharpen_threshold);
     f.f("HdrFusion", &mut p.hdr_fusion);
+    f.f("HighlightRecovery", &mut p.highlight_recovery);
+    f.f("HighlightClarity", &mut p.highlight_clarity);
     f.f("Straighten", &mut p.straighten);
     if let Some(v) = f.s("Crop").map(|s| parse_nums(&s)) {
         if let [l, t, r, b] = v[..] {
@@ -1059,6 +1063,8 @@ mod tests {
         p.sharpen_radius = 1.5;
         p.sharpen_threshold = 0.02;
         p.hdr_fusion = 0.7;
+        p.highlight_recovery = 0.8;
+        p.highlight_clarity = 0.4;
         p.local = vec![
             Stroke {
                 ev: -0.5,

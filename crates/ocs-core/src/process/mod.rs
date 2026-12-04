@@ -6,6 +6,7 @@ pub mod film;
 pub mod frames;
 pub mod geometry;
 pub mod hdr;
+pub mod highlights;
 pub mod local;
 pub mod planes;
 pub mod register;
@@ -114,6 +115,12 @@ pub struct ProcessSettings {
     /// HDR scans: how much of the exposure fusion is used (0 = the merged exposures
     /// rendered like a single scan, 1 = full fusion of shadows and highlights).
     pub hdr_fusion: f32,
+    /// Highlight recovery 0..1: where the rendering clips to white, a darker rendering
+    /// of the same scan is blended in (see [`highlights`]).
+    pub highlight_recovery: f32,
+    /// Local contrast of the brightest tones 0..1 (clouds in a sky), with their grain
+    /// reduced; darker tones are left as they are.
+    pub highlight_clarity: f32,
     /// Dodge & burn brush strokes (see [`local`]).
     pub local: Vec<Stroke>,
 }
@@ -153,6 +160,8 @@ impl Default for ProcessSettings {
             crop: None,
             keep_ir: false,
             hdr_fusion: 1.0,
+            highlight_recovery: 0.0,
+            highlight_clarity: 0.0,
             local: vec![],
         }
     }
@@ -375,6 +384,7 @@ pub fn finish_cancellable(
             q
         }
     };
+    let p0 = p; // the scan (linear transmission), before `p` becomes the rendering
     let mut p = if ev.len() > 1 && s.hdr_fusion > 0.0 {
         // exposure fusion: the weights come from how each exposure looks without the
         // local adjustments, so dodging and burning are not "corrected" by the fusion
@@ -417,6 +427,15 @@ pub fn finish_cancellable(
         render(0.0, true)
     };
 
+    // highlight recovery: what the rendering clips beyond white, brought back under it
+    if s.highlight_recovery > 0.0 {
+        let mut u = film_render.render_ex(p0, to_base, local.as_deref(), true);
+        if bw && u.channels() >= 3 {
+            u = film::to_gray(&u);
+        }
+        highlights::recover(&mut p, &u, s.highlight_recovery);
+    }
+
     if cancel() {
         return None;
     }
@@ -443,6 +462,7 @@ pub fn finish_cancellable(
     enhance::tone(&mut p, s.brightness, s.contrast, s.gamma, &s.curve);
     enhance::channel_curves(&mut p, &s.channel_curves);
     enhance::color_balance(&mut p, s.color_balance);
+    highlights::clarity(&mut p, s.highlight_clarity, res_x);
     enhance::lch(&mut p, &s.lch);
     enhance::saturation(&mut p, s.saturation);
     enhance::unsharp_mask(&mut p, s.sharpen, s.sharpen_radius, s.sharpen_threshold);

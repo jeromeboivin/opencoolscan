@@ -56,6 +56,20 @@ before scanning:
 
 Nothing is asked while the scanner runs, so a batch can run unattended.
 
+### Renaming a scan
+
+**Rename Scan** renames a scan's files together: its DNGs (`holiday.dng`,
+`holiday_ev-1.5.dng`…), its sidecar, and the exports named after it (`scan001.tif` →
+`holiday.tif`, `scan001-BW.jpg` → `holiday-BW.jpg`; an export given another name keeps
+it). The sidecar's `ocs:Exposures` and `ocs:Exports` are updated; the DNGs are renamed
+but not rewritten (their `OriginalRawFileName` keeps the name they were scanned with).
+Nothing is renamed if a file of the new name exists, and a failure half-way puts the
+files back. Exports keep their link: their `ocs:Source` still names the old sidecar, and
+the sidecar is then found by its document ID (see *Opening files*).
+
+Renaming by hand is not safe: the sidecar lists its DNGs by file name, and a DNG finds
+its sidecar by its stem.
+
 ### Deleting a scan
 
 **Delete Scan** moves the frame's DNGs, its sidecar and the exports its sidecar lists to
@@ -283,6 +297,8 @@ reads back to the same `f32`. Lists of numbers are space-separated.
 | `ocs:Sharpen`, `ocs:SharpenRadius`, `ocs:SharpenThreshold` | real | `0`, `1`, `0.01` | |
 | `ocs:EnableLocal` | boolean | `True` | HDR / Dodge & Burn switch |
 | `ocs:HdrFusion` | real 0..1 | `1` | `hdr_fusion` |
+| `ocs:HighlightRecovery` | real 0..1 | `0` | `highlight_recovery`: tones beyond white brought back under it |
+| `ocs:HighlightClarity` | real 0..1 | `0` | `highlight_clarity`: local contrast of the bright tones, grain calmed |
 | `ocs:Strokes` | Seq of stroke | empty | dodge & burn (below) |
 | `ocs:Straighten` | real, degrees | `0` | new: straighten angle, clockwise |
 | `ocs:Crop` | 4 reals, or absent | absent = no crop | new: crop (below) |
@@ -409,8 +425,11 @@ even if the sidecar has changed since.
   created with the current default settings, and the bracket is gathered from the DNGs
   in the folder with the same `BracketID`.
 * **A sidecar** (`.xmp`): as above.
-* **An export** whose `ocs:Source` resolves to a sidecar with the matching document ID:
-  OpenCoolScan offers to open the document instead (or the export as a plain image).
+* **An export** linked to a document: OpenCoolScan offers to open the document instead
+  (or the export as a plain image). The sidecar is the one `ocs:Source` names when its
+  document ID matches; otherwise (the scan was renamed, or its files moved by hand) the
+  sidecar with that document ID is looked for in the folder `ocs:Source` points into,
+  the export's folder and the export folder's sub-folders.
 * **Any other image**: opened as a plain image, as today.
 
 If an exposure of a bracket is missing, the document opens with the others and a warning;
