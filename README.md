@@ -98,7 +98,10 @@ windows, in a modern dark or light theme (View → Dark Theme). See
    sync); **Edit → Copy Settings to Selected Frames** gives them all the settings of the
    frame shown. The crop marquee and HDR stay each frame's own. A previewed frame is
    scanned with the exposure and focus measured at its preview, so the scan matches it;
-   frames never previewed are metered and focused when scanned. **Scanner →
+   frames never previewed are metered and focused when scanned. Changing the film type,
+   auto exposure, exposure or analog gain of previewed frames (or moving them) previews
+   them again in the background, the frame shown first, while you keep editing; Scan
+   pressed meanwhile waits for these previews. **Scanner →
    Detect Frames on Strip** (or Scanner Extras) finds the pictures actually on the strip,
    even when they straddle holder slots.
 4. **Preview**. Drag on the preview to crop; the zoom button previews the crop at a higher
@@ -203,7 +206,8 @@ every command byte-for-byte, and emulates the SA-21 slot limits. With
 holder slots, like a real roll.
 
 `OCS_GUI_SCRIPT="detect,frame=2,preview,scan,quit"` drives the GUI automatically, for headless
-tests under Xvfb.
+tests under Xvfb. Each step waits for the scanner, but a step written `&step` runs at once
+(e.g. `&gain=0.5` while previews run).
 
 ```bash
 cargo test --release

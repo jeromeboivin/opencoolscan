@@ -329,7 +329,8 @@ impl App {
             ui.add_space(18.0);
             let busy_scan =
                 self.busy && (self.task.contains("scan") || self.task.contains("Batch"));
-            let r = theme::round_button(ui, "Scan", ready, busy_scan);
+            // during the re-previews, Scan queues the scan behind them
+            let r = theme::round_button(ui, "Scan", ready || self.repreview.running(), busy_scan);
             let n = self.scan_frames().len();
             self.hint(
                 &r,
@@ -538,6 +539,7 @@ impl App {
                     .unwrap_or(caps.res_x_max);
                 self.frame_states
                     .previewing(&[self.frame], self.frame, &self.st);
+                self.repreview.previewing(&[self.frame]);
                 self.progress_open = true;
                 self.pending_cover = c;
                 self.send(

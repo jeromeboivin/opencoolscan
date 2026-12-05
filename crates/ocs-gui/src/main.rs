@@ -10,6 +10,7 @@ mod docview;
 mod frame_state;
 mod palettes;
 mod prefs;
+mod repreview;
 mod scan_window;
 mod settings;
 mod sync;

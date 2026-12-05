@@ -1075,6 +1075,31 @@ mod tests {
     }
 
     #[test]
+    fn a_frame_previewed_again_is_scanned_with_its_new_measure() {
+        let dir = std::env::temp_dir().join(format!("ocs-gui-lock6-{}", std::process::id()));
+        let mut s = slides_with_a_blank_frame_6();
+        // first preview without auto exposure: the exposure asked for is locked
+        let (_, before) = measured(&preview_events(&mut s, &preview_job(&[2])))[0];
+        assert_eq!(
+            rgb(&before),
+            rgb(&Measured {
+                exposure: Exposure::default(),
+                focus: 0
+            })
+        );
+        // auto exposure turned on: the re-preview measures again
+        let (_, after) = measured(&preview_events(&mut s, &metering_preview_job(&[2], 0.0)))[0];
+        assert_ne!(rgb(&after), rgb(&before));
+        let (events, infos) = scan_events(
+            &mut s,
+            vec![metering_frame_job(2, 0.0, 1.0, Some(after))],
+            &dir,
+        );
+        assert!(!metered_or_focused(&lines_of_frame(&events, 2)));
+        assert_eq!(exposure_of(&infos[0].1), rgb(&after));
+    }
+
+    #[test]
     fn cancelling_a_batch_preview_keeps_the_finished_ones_and_the_scanner_ready() {
         let mut s = Scanner::open(Box::new(open_sim(SimConfig::default()))).unwrap();
         let cancel = AtomicBool::new(false);

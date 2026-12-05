@@ -22,6 +22,7 @@ use ocs_core::{workflow, RawImage};
 use crate::curves::{CurveCmd, EditorState};
 use crate::docview::{self, EditState};
 use crate::frame_state::FrameStates;
+use crate::repreview::{self, Poll};
 use crate::settings::{self, film_type, FrameSettings, GuiSettings};
 use crate::theme::{self, Icon};
 use crate::worker::{self, Cmd, Event, FrameJob, FramePreview, PreviewJob, SaveSpec, ScanJob};
@@ -358,8 +359,11 @@ pub struct App {
     pub strip: Option<Strip>,
     /// Position adjustment of each frame (mm along the film), on top of `st.offset_mm`.
     pub frame_offsets: BTreeMap<u32, f64>,
-    /// Each frame's own settings (and, later, what was measured at its preview).
+    /// Each frame's own settings, and the exposure and focus measured at its preview.
     pub frame_states: FrameStates,
+    /// Frames to preview again because their exposure settings or position changed, and
+    /// a scan waiting for them (with its answer to the file-clash question).
+    pub repreview: repreview::Queue<(Vec<u32>, Option<crate::documents::ClashChoice>)>,
     /// Frames with a real preview (not just a vignette).
     pub real_previews: BTreeSet<u32>,
     /// Make the strip overview as soon as the scanner is idle (film just inserted).
@@ -467,6 +471,7 @@ impl App {
             strip: None,
             frame_offsets: BTreeMap::new(),
             frame_states: FrameStates::default(),
+            repreview: repreview::Queue::default(),
             real_previews: BTreeSet::new(),
             auto_overview: false,
             strip_edit: false,
@@ -703,27 +708,32 @@ impl App {
 
     /// Move frame `frame` by `delta_mm` along the film: frame 1 moves the whole strip (as
     /// Nikon Scan's first-frame offset), the others move alone. The frames moved lose
-    /// their previews, and the exposure and focus measured there.
+    /// their previews, and the exposure and focus measured there: those that had one are
+    /// previewed again (re-preview queue).
     pub fn nudge_frame(&mut self, frame: u32, delta_mm: f64) {
         if delta_mm == 0.0 {
             return;
         }
+        // the frames moved that had a preview are previewed again where they are now
+        let moved: Vec<u32> = if frame <= 1 {
+            let others: Vec<u32> = self.real_previews.iter().copied().collect();
+            repreview::affected(self.frame, &others, |f| self.real_previews.contains(&f))
+        } else {
+            repreview::affected(frame, &[], |f| self.real_previews.contains(&f))
+        };
         if frame <= 1 {
             self.st.offset_mm = (self.st.offset_mm + delta_mm).clamp(-10.0, 10.0);
             self.previews.clear();
             self.real_previews.clear();
             self.covers.clear();
-            for f in 1..=self.n_frames() {
-                self.frame_states.unlock(f);
-            }
         } else {
             let o = self.frame_offsets.entry(frame).or_insert(0.0);
             *o = (*o + delta_mm).clamp(-10.0, 10.0);
             self.previews.remove(&frame);
             self.real_previews.remove(&frame);
             self.covers.remove(&frame);
-            self.frame_states.unlock(frame);
         }
+        self.queue_re_preview(&moved);
         self.rebuild_strip_thumbs();
     }
 
@@ -753,32 +763,101 @@ impl App {
         self.selected.len() > 1 && self.selected.contains(&self.frame)
     }
 
-    /// Before the pass that may edit the palette: the frame shown and its settings, when
-    /// the changes are to be synced to the selection.
+    /// Before the pass that may edit the palette: the frame shown and its settings, to
+    /// sync the changes to the selection and see whether they make previews stale.
     fn sync_base(&self) -> Option<(u32, FrameSettings)> {
-        (self.target == Target::Scan && self.syncs_selection())
-            .then(|| (self.frame, FrameSettings::of(&self.st)))
+        (self.target == Target::Scan).then(|| (self.frame, FrameSettings::of(&self.st)))
     }
 
     /// Auto-sync, after that pass: the controls the palette changed for the frame shown
     /// (still shown, still edited) are written to the other selected frames. Not when
-    /// another frame was shown or an image window took the palette meanwhile.
+    /// another frame was shown or an image window took the palette meanwhile. A change
+    /// of film type, exposure or analog gain queues new previews of the frames it reached
+    /// (the shown one among them).
     fn auto_sync(&mut self, base: Option<(u32, FrameSettings)>, ctx: &egui::Context) {
         let Some((frame, before)) = base else { return };
-        if frame != self.frame || self.target != Target::Scan || !self.syncs_selection() {
+        if frame != self.frame || self.target != Target::Scan {
             return;
         }
-        let frames: Vec<u32> = self.selected.iter().copied().collect();
         let after = FrameSettings::of(&self.st);
-        let synced = self.frame_states.sync(&frames, frame, &before, &after);
-        if !synced.frames.is_empty() {
-            log::info!(
-                "auto-sync {:?} to frames {:?}",
-                synced.controls,
-                synced.frames
-            );
+        if after == before {
+            return;
         }
-        self.vignettes_changed(&synced.frames, ctx);
+        let (controls, reached) = if self.syncs_selection() {
+            let frames: Vec<u32> = self.selected.iter().copied().collect();
+            let synced = self.frame_states.sync(&frames, frame, &before, &after);
+            if !synced.frames.is_empty() {
+                log::info!(
+                    "auto-sync {:?} to frames {:?}",
+                    synced.controls,
+                    synced.frames
+                );
+            }
+            self.vignettes_changed(&synced.frames, ctx);
+            (synced.controls, synced.frames)
+        } else {
+            (crate::sync::changed(&before, &after), vec![])
+        };
+        if repreview::invalidates(&controls) {
+            let frames = repreview::affected(frame, &reached, |f| self.real_previews.contains(&f));
+            self.queue_re_preview(&frames);
+        }
+    }
+
+    /// The previews of `frames` (shown frame first) and the exposure and focus measured
+    /// there are stale: they are unlocked at once (a scan never uses them) and queued for
+    /// new previews, which start once the settings stay put.
+    fn queue_re_preview(&mut self, frames: &[u32]) {
+        for &f in frames {
+            self.frame_states.unlock(f);
+        }
+        if self.repreview.change(frames, std::time::Instant::now()) {
+            let line = "Settings changed again: the previews start over.";
+            log::info!("{line}");
+            self.log.push(line.into());
+            self.cancel_task();
+        }
+    }
+
+    /// Run the re-preview queue: start its previews when the settings stayed put and the
+    /// scanner is free, and the scan that waited for them when they are done.
+    fn pump_repreview(&mut self, ctx: &egui::Context) {
+        if !self.repreview.active() && self.repreview.waiting_scan().is_none() {
+            return;
+        }
+        let idle = self.ready();
+        match self
+            .repreview
+            .poll(std::time::Instant::now(), idle, self.frame)
+        {
+            Poll::Wait => ctx.request_repaint_after(std::time::Duration::from_millis(100)),
+            Poll::Start(frames) => {
+                let list = frames
+                    .iter()
+                    .map(|f| f.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let line = format!(
+                    "Frame(s) {list}: exposure settings or position changed, previewing again."
+                );
+                log::info!("{line}");
+                self.log.push(line);
+                if frames.contains(&self.frame) {
+                    self.view = None;
+                }
+                self.pending_cover = Crop::FULL;
+                let job = self.preview_job(&frames);
+                self.send("Re-preview", Cmd::Preview(job));
+                self.queue = frames
+                    .iter()
+                    .map(|f| format!("Item {f} Preview (again)"))
+                    .collect();
+                if let Some((frames, _)) = self.repreview.waiting_scan() {
+                    self.queue.push(waiting_scan_line(frames));
+                }
+            }
+            Poll::Scan((frames, choice)) => self.scan_of(frames, choice),
+        }
     }
 
     /// Whether `frame` is scanned in HDR (a bracket of three exposures).
@@ -824,6 +903,7 @@ impl App {
         self.strip = None;
         self.frame_offsets.clear();
         self.frame_states.forget_film();
+        self.repreview.forget();
         self.previews.clear();
         self.real_previews.clear();
         self.covers.clear();
@@ -1106,17 +1186,9 @@ impl App {
         let frames = self.scan_frames();
         // frames previewed for the first time take a copy of the palette
         self.frame_states.previewing(&frames, self.frame, &self.st);
-        let per_frame = self.frame_settings_of(&frames);
-        let job = PreviewJob {
-            frames: per_frame
-                .iter()
-                .map(|(f, fs)| FramePreview {
-                    frame: *f,
-                    params: self.frame_scan_params(*f, fs, Context::Preview),
-                    hdr_ev: fs.hdr_ev,
-                })
-                .collect(),
-        };
+        // these previews measure the settings as they are: no need to queue them again
+        self.repreview.previewing(&frames);
+        let job = self.preview_job(&frames);
         self.progress_open = true;
         self.pending_cover = Crop::FULL;
         if frames.contains(&self.frame) {
@@ -1127,6 +1199,21 @@ impl App {
             self.queue = frames.iter().map(|f| format!("Item {f} Preview")).collect();
         } else {
             self.send("Acquiring preview", Cmd::Preview(job));
+        }
+    }
+
+    /// Previews of `frames`, each with its own settings.
+    fn preview_job(&self, frames: &[u32]) -> PreviewJob {
+        PreviewJob {
+            frames: self
+                .frame_settings_of(frames)
+                .iter()
+                .map(|(f, fs)| FramePreview {
+                    frame: *f,
+                    params: self.frame_scan_params(*f, fs, Context::Preview),
+                    hdr_ev: fs.hdr_ev,
+                })
+                .collect(),
         }
     }
 
@@ -1148,6 +1235,7 @@ impl App {
         }
         self.frame_states
             .previewing(&[self.frame], self.frame, &self.st);
+        self.repreview.previewing(&[self.frame]);
         let mut params = self.scan_params(self.frame, Context::Preview);
         params.auto_exposure = if self.st.ae == AutoExposure::Off {
             AutoExposure::Smart
@@ -1173,6 +1261,7 @@ impl App {
         }
         self.previews.clear();
         self.frame_states.forget_film();
+        self.repreview.forget();
         self.covers.clear();
         self.thumbs.clear();
         self.preview_tex = None;
@@ -1227,7 +1316,10 @@ impl App {
     /// The Scan button: batch scans first show the File Saving Options when the
     /// preferences ask for it.
     pub fn press_scan(&mut self) {
-        if !self.scanner_action() {
+        // while frames are previewed again, the scan waits for them
+        if self.repreview.running() {
+            self.activate(Target::Scan);
+        } else if !self.scanner_action() {
             return;
         }
         let batch = self.scan_frames().len() > 1;
@@ -1245,11 +1337,29 @@ impl App {
     /// Start the scan; `choice` answers the question asked when a file of the new
     /// scans already exists (asked once, before scanning).
     pub fn start_scan_with(&mut self, choice: Option<crate::documents::ClashChoice>) {
+        self.scan_of(self.scan_frames(), choice);
+    }
+
+    /// Scan `frames` (see [`App::start_scan_with`]).
+    fn scan_of(&mut self, frames: Vec<u32>, choice: Option<crate::documents::ClashChoice>) {
         use crate::documents::ClashChoice;
+        // frames waiting for a new preview: the scan starts after them, so that every
+        // frame is scanned with the exposure and focus measured with its settings
+        let line = waiting_scan_line(&frames);
+        let (frames, choice) = match self.repreview.wait_scan((frames, choice)) {
+            Ok(()) => {
+                let msg = "Scan queued: it starts when the frames being previewed again are done.";
+                log::info!("{msg}");
+                self.log.push(msg.into());
+                self.queue.push(line);
+                self.progress_open = true;
+                return;
+            }
+            Err(waiting) => waiting,
+        };
         if !self.scanner_action() {
             return;
         }
-        let frames = self.scan_frames();
         let batch = frames.len() > 1;
         let ctx = if batch {
             Context::Batch
@@ -1349,6 +1459,7 @@ impl App {
     pub fn reconnect(&mut self) {
         self.previews.clear();
         self.frame_states.forget_film();
+        self.repreview.forget();
         self.covers.clear();
         self.thumbs.clear();
         self.preview_tex = None;
@@ -1543,7 +1654,10 @@ impl App {
                     measured,
                 } => {
                     // the frame's scan reuses the exposure and focus of its preview
-                    self.frame_states.lock(frame, measured);
+                    // (unless a change made them stale meanwhile: it is previewed again)
+                    if self.repreview.previewed(frame) {
+                        self.frame_states.lock(frame, measured);
+                    }
                     match bracket {
                         Some(b) => {
                             self.preview_hdr.insert(frame, *b);
@@ -1662,6 +1776,9 @@ impl App {
                     self.dlg.message = Some(e);
                 }
                 Event::Idle => {
+                    if self.repreview.running() {
+                        self.repreview.idle();
+                    }
                     if self.busy {
                         self.log.push(format!("{} completed {}.", self.task, now()));
                     }
@@ -1838,13 +1955,16 @@ impl App {
             }
             self.script_wait = None;
         }
-        if self.busy || self.device.is_none() {
+        // "&step": run it even while the scanner works (e.g. a change during a preview)
+        let now = self.script.front().is_some_and(|s| s.starts_with('&'));
+        if (self.busy && !now) || self.device.is_none() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
             return;
         }
         let Some(step) = self.script.pop_front() else {
             return;
         };
+        let step = step.trim_start_matches('&').to_string();
         log::info!("script: {step}");
         let (cmd, arg) = step.split_once('=').unwrap_or((step.as_str(), ""));
         match cmd {
@@ -1867,6 +1987,7 @@ impl App {
                     _ => AutoExposure::Smart,
                 }
             }
+            "gain" => self.st.analog_ev[0] = arg.parse().unwrap_or(0.0),
             "film" => {
                 self.st.film_kind = match arg {
                     "positive" => settings::FilmKind::Positive,
@@ -2256,6 +2377,7 @@ impl App {
                         self.thumbs.clear();
                         self.previews.clear();
                         self.frame_states.forget_film();
+                        self.repreview.forget();
         self.covers.clear();
                         self.proc_dirty = true;
                         ui.close_menu();
@@ -3452,6 +3574,7 @@ impl eframe::App for App {
             self.proc_dirty = true;
         }
         self.handle_events(ctx);
+        self.pump_repreview(ctx);
         self.poll_holder(ctx);
         self.run_auto_overview();
         self.pump_renders(ctx);
@@ -3526,6 +3649,16 @@ impl eframe::App for App {
         self.dialogs(ctx, area);
         self.auto_sync(sync_base, ctx);
     }
+}
+
+/// The Progress Window's queue line of a scan of `frames` waiting for the re-previews.
+fn waiting_scan_line(frames: &[u32]) -> String {
+    let list = frames
+        .iter()
+        .map(|f| f.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("Scan of frame(s) {list} (after the previews)")
 }
 
 #[cfg(test)]

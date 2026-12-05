@@ -1138,6 +1138,7 @@ impl App {
                     self.thumbs.clear();
                     self.previews.clear();
                     self.frame_states.forget_film();
+                    self.repreview.forget();
         self.covers.clear();
                     self.proc_dirty = true;
                 }
