@@ -281,8 +281,12 @@ reads back to the same `f32`. Lists of numbers are space-separated.
 | `ocs:EnablePostProcessing` | boolean | `False` | ROC / GEM switch |
 | `ocs:RestoreColors` | real 0..1 | `0` | `restore_colors` |
 | `ocs:Grain` | real 0..1 | `0` | `grain` |
-| `ocs:EnableDee` | boolean | `False` | DEE switch |
-| `ocs:Shadows`, `ocs:Highlights` | real 0..1 | `0` | `shadows`, `highlights` |
+| `ocs:EnableShadowsHighlights` | boolean | `True` | Shadows/Highlights switch |
+| `ocs:ShadowsAmount`, `ocs:HighlightsAmount` | real 0..1 | `0` | `shadows_highlights.{shadows,highlights}.amount` (0 = off) |
+| `ocs:ShadowsTone`, `ocs:HighlightsTone` | real 0..1 | `0.5` | tonal width of each |
+| `ocs:ShadowsRadius`, `ocs:HighlightsRadius` | real, pixels | `150` | neighbourhood of each, in pixels of a full-resolution (2900 dpi) scan |
+| `ocs:ShadowsHighlightsColor` | real −1..1 | `0.2` | `shadows_highlights.color`: saturation of the adjusted areas |
+| `ocs:MidtoneContrast` | real −1..1 | `0` | `shadows_highlights.midtone_contrast` |
 | `ocs:EnableColorBalance` | boolean | `True` | Colour Balance switch |
 | `ocs:Brightness`, `ocs:Contrast` | real | `0` | |
 | `ocs:ColorBalance` | 3 reals −1..1 | `0 0 0` | `color_balance` |

@@ -329,7 +329,8 @@ pub struct App {
     pub lch_channel: usize,
     pub lch_state: EditorState,
     pub pick: Option<CurveCmd>,
-    pub ice_more: bool,
+    /// Shadows/Highlights palette: "Show more options".
+    pub sh_more: bool,
     pub analog_dirty: bool,
     /// Dodge & burn brush active on the edited image window, and a stroke in progress.
     pub brush_on: bool,
@@ -448,7 +449,7 @@ impl App {
             lch_channel: 0,
             lch_state: EditorState::default(),
             pick: None,
-            ice_more: false,
+            sh_more: false,
             analog_dirty: false,
             brush_on: false,
             painting: false,
@@ -1785,6 +1786,15 @@ impl App {
                 self.st.proc.despot = true;
             }
             "brightness" => self.st.proc.brightness = arg.parse().unwrap_or(0.0),
+            "shadows" => {
+                self.st.proc.shadows_highlights.shadows.amount = arg.parse().unwrap_or(0.35);
+                self.proc_dirty = true;
+            }
+            "highlights" => {
+                self.st.proc.shadows_highlights.highlights.amount = arg.parse().unwrap_or(0.35);
+                self.proc_dirty = true;
+            }
+            "shmore" => self.sh_more = arg != "0",
             "nudge" => {
                 if let Some((f, mm)) = arg.split_once(':') {
                     if let (Ok(f), Ok(mm)) = (f.parse::<u32>(), mm.parse::<f64>()) {

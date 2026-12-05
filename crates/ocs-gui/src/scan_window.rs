@@ -392,11 +392,16 @@ impl App {
                     d => d.label().to_string(),
                 },
             ));
+            let sh = &pr.shadows_highlights;
             lines.push((
-                "Digital DEE:".into(),
+                "Shadows/Highlights:".into(),
                 off_or(
-                    pr.shadows > 0.0 || pr.highlights > 0.0,
-                    format!("{}", (pr.shadows * 100.0).round()),
+                    self.st.enables.shadows_highlights && !sh.is_identity(),
+                    format!(
+                        "{} / {}",
+                        (sh.shadows.amount * 100.0).round(),
+                        (sh.highlights.amount * 100.0).round()
+                    ),
                 ),
             ));
             lines.push((

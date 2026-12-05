@@ -290,9 +290,15 @@ pub fn develop_el(name: &str, d: &Develop) -> Element {
     t("EnablePostProcessing", boolean(en.post_processing));
     t("RestoreColors", num(p.restore_colors));
     t("Grain", num(p.grain));
-    t("EnableDee", boolean(en.dee));
-    t("Shadows", num(p.shadows));
-    t("Highlights", num(p.highlights));
+    let sh = &p.shadows_highlights;
+    t("EnableShadowsHighlights", boolean(en.shadows_highlights));
+    for (k, r) in [("Shadows", &sh.shadows), ("Highlights", &sh.highlights)] {
+        t(&format!("{k}Amount"), num(r.amount));
+        t(&format!("{k}Tone"), num(r.tone));
+        t(&format!("{k}Radius"), num(r.radius));
+    }
+    t("ShadowsHighlightsColor", num(sh.color));
+    t("MidtoneContrast", num(sh.midtone_contrast));
     t("EnableColorBalance", boolean(en.color_balance));
     t("Brightness", num(p.brightness));
     t("Contrast", num(p.contrast));
@@ -357,7 +363,7 @@ pub fn read_develop(e: &Element) -> Develop {
     let en = &mut d.enables;
     f.b("EnableIce", &mut en.ice);
     f.b("EnablePostProcessing", &mut en.post_processing);
-    f.b("EnableDee", &mut en.dee);
+    f.b("EnableShadowsHighlights", &mut en.shadows_highlights);
     f.b("EnableColorBalance", &mut en.color_balance);
     f.b("EnableCurves", &mut en.curves);
     f.b("EnableLch", &mut en.lch);
@@ -389,8 +395,17 @@ pub fn read_develop(e: &Element) -> Develop {
     f.b("Despot", &mut p.despot);
     f.f("RestoreColors", &mut p.restore_colors);
     f.f("Grain", &mut p.grain);
-    f.f("Shadows", &mut p.shadows);
-    f.f("Highlights", &mut p.highlights);
+    let sh = &mut p.shadows_highlights;
+    for (k, r) in [
+        ("Shadows", &mut sh.shadows),
+        ("Highlights", &mut sh.highlights),
+    ] {
+        f.f(&format!("{k}Amount"), &mut r.amount);
+        f.f(&format!("{k}Tone"), &mut r.tone);
+        f.f(&format!("{k}Radius"), &mut r.radius);
+    }
+    f.f("ShadowsHighlightsColor", &mut sh.color);
+    f.f("MidtoneContrast", &mut sh.midtone_contrast);
     f.f("Brightness", &mut p.brightness);
     f.f("Contrast", &mut p.contrast);
     if let Some(v) = f.s("ColorBalance").map(|s| parse_nums(&s)) {
@@ -1025,6 +1040,7 @@ impl ScanInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::process::shadows::{ShadowsHighlights, ToneRange};
 
     fn changed_develop() -> Develop {
         let mut d = Develop::default();
@@ -1040,8 +1056,20 @@ mod tests {
         p.despot = true;
         p.restore_colors = 0.3;
         p.grain = 0.2;
-        p.shadows = 0.25;
-        p.highlights = 0.15;
+        p.shadows_highlights = ShadowsHighlights {
+            shadows: ToneRange {
+                amount: 0.35,
+                tone: 0.4,
+                radius: 120.0,
+            },
+            highlights: ToneRange {
+                amount: 0.15,
+                tone: 0.6,
+                radius: 80.0,
+            },
+            color: -0.1,
+            midtone_contrast: 0.25,
+        };
         p.brightness = -0.1;
         p.contrast = 0.2;
         p.color_balance = [0.1, -0.2, 0.05];
@@ -1087,7 +1115,7 @@ mod tests {
             lch: false,
             ice: true,
             post_processing: true,
-            dee: true,
+            shadows_highlights: false,
             local: false,
         };
         d
@@ -1142,6 +1170,32 @@ mod tests {
         assert!(d
             .to_xmp()
             .contains("<ocs:NewTopLevel>kept</ocs:NewTopLevel>"));
+    }
+
+    #[test]
+    fn an_old_sidecar_with_digital_dee_opens_without_shadows_highlights() {
+        let x = format!(
+            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="{}">
+            <rdf:Description rdf:about="" xmlns:ocs="{}" ocs:FormatVersion="1">
+              <ocs:Develop rdf:parseType="Resource">
+                <ocs:EnableDee>True</ocs:EnableDee>
+                <ocs:Shadows>0.6</ocs:Shadows>
+                <ocs:Highlights>0.4</ocs:Highlights>
+                <ocs:Gamma>1.5</ocs:Gamma>
+              </ocs:Develop>
+            </rdf:Description></rdf:RDF></x:xmpmeta>"#,
+            xmp::NS_RDF,
+            xmp::NS_OCS
+        );
+        let d = Document::from_xmp(&x).unwrap();
+        assert!(d.develop.proc.shadows_highlights.is_identity());
+        assert!(crate::develop::effective(&d.develop, false)
+            .shadows_highlights
+            .is_identity());
+        assert_eq!(d.develop.proc.gamma, 1.5);
+        // and they are not written back
+        let out = d.to_xmp();
+        assert!(!out.contains("Dee"), "{out}");
     }
 
     #[test]

@@ -28,7 +28,8 @@ SANE `coolscan2`/`coolscan3` backends. It is documented in [docs/PROTOCOL.md](do
 | Colour negative, slide, B&W | ✅ negative inversion based on film density, with orange-mask removal |
 | Digital ICE (IR dust removal) | ✅ own algorithm, independent of ICE: IR crosstalk correction, then inpainting |
 | — (not in Nikon Scan) | ✅ **scratch and spot removal without IR**, which also works on silver B&W film (Digital ICE does not) |
-| Digital ROC / GEM / DEE | ✅ equivalents: colour restoration, grain reduction, shadow/highlight adjustment |
+| Digital ROC / GEM | ✅ equivalents: colour restoration, grain reduction |
+| Digital DEE | replaced by **Shadows/Highlights**, in the manner of Photoshop's tool: Amount, Tone and Radius for each end, Color and Midtone contrast; edge-aware, so no halo around a dark subject against the sky |
 | Multi-sample scanning | ✅ hardware multi-sampling (LS-50/5000), or several passes registered and averaged (LS-40) |
 | — (not in Nikon Scan) | ✅ **HDR scanning**: three exposures (−x, metered, +x EV), aligned, merged and fused so both the shadows and the highlights keep their detail; the three raw exposures are kept |
 | — (not in Nikon Scan) | ✅ **dodge & burn** with a brush on the scanned image, like a raw developer's adjustment brush; on an HDR scan, burning a highlight uses the darker exposure and dodging a shadow the brighter one |

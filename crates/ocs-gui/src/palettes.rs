@@ -1,7 +1,8 @@
 //! "Tool Palette 1": the tool chest of Nikon Scan with its eleven palettes (Layout Tools,
 //! Information, Crop, Curves, Color Balance, Unsharp Mask, LCH Editor, Digital ICE4
 //! Advanced, Analog Gain, Scan Image Enhancer, Scanner Extras), each mapped onto the
-//! OpenCoolScan pipeline, plus OpenCoolScan's own "HDR / Dodge & Burn".
+//! OpenCoolScan pipeline, plus OpenCoolScan's own "Shadows/Highlights" and
+//! "HDR / Dodge & Burn".
 
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 
@@ -20,7 +21,7 @@ pub struct PaletteDef {
     pub menu: bool,
 }
 
-pub const PALETTES: [PaletteDef; 12] = [
+pub const PALETTES: [PaletteDef; 13] = [
     PaletteDef {
         key: "layout",
         title: "Layout Tools",
@@ -75,6 +76,11 @@ pub const PALETTES: [PaletteDef; 12] = [
         key: "extras",
         title: "Scanner Extras",
         menu: false,
+    },
+    PaletteDef {
+        key: "shadhigh",
+        title: "Shadows/Highlights",
+        menu: true,
     },
     PaletteDef {
         key: "local",
@@ -355,6 +361,7 @@ impl App {
                                             "ice" => self.p_ice(ui),
                                             "analog" => self.p_analog(ui),
                                             "sie" => self.p_sie(ui),
+                                            "shadhigh" => self.p_shadows_highlights(ui),
                                             "local" => self.p_local(ui),
                                             _ => self.p_extras(ui),
                                         }
@@ -377,6 +384,7 @@ impl App {
             "colorbal" => Some(e.color_balance),
             "usm" => Some(e.usm),
             "lch" => Some(e.lch),
+            "shadhigh" => Some(e.shadows_highlights),
             "local" => Some(e.local),
             _ => None,
         }
@@ -389,6 +397,7 @@ impl App {
             "colorbal" => e.color_balance = !e.color_balance,
             "usm" => e.usm = !e.usm,
             "lch" => e.lch = !e.lch,
+            "shadhigh" => e.shadows_highlights = !e.shadows_highlights,
             "local" => e.local = !e.local,
             _ => {}
         }
@@ -417,6 +426,7 @@ impl App {
                 p.sharpen_threshold = d.sharpen_threshold;
             }
             "lch" => p.lch = Default::default(),
+            "shadhigh" => p.shadows_highlights = Default::default(),
             "local" => {
                 p.hdr_fusion = d.hdr_fusion;
                 p.local.clear();
@@ -426,13 +436,10 @@ impl App {
                 p.dust = DustMode::Normal;
                 p.restore_colors = 0.0;
                 p.grain = 0.0;
-                p.shadows = 0.0;
-                p.highlights = 0.0;
                 p.unscratch = 0.0;
                 p.despot = false;
                 self.st.enables.ice = false;
                 self.st.enables.post_processing = false;
-                self.st.enables.dee = false;
             }
             _ => {}
         }
@@ -953,31 +960,6 @@ impl App {
         if nslider(ui, "Digital GEM:", &mut gem, 0.0..=4.0, 1.0, 0, "", pp) {
             p.grain = gem / 4.0;
         }
-        ui.checkbox(
-            &mut self.st.enables.dee,
-            egui::RichText::new("Enable Digital DEE").color(theme::pal().text_dim),
-        );
-        let dee = self.st.enables.dee;
-        let p = &mut self.st.proc;
-        let mut sh = (p.shadows * 100.0).round();
-        if nslider(ui, "Shadow Adj.:", &mut sh, 0.0..=100.0, 1.0, 0, "", dee) {
-            p.shadows = sh / 100.0;
-        }
-        if self.ice_more {
-            let mut hl = (p.highlights * 100.0).round();
-            if nslider(ui, "Highlight Adj.:", &mut hl, 0.0..=100.0, 1.0, 0, "", dee) {
-                p.highlights = hl / 100.0;
-            }
-        }
-        ui.horizontal(|ui| {
-            ui.add_space(30.0);
-            if ui
-                .button(if self.ice_more { "<< Less" } else { "More >>" })
-                .clicked()
-            {
-                self.ice_more = !self.ice_more;
-            }
-        });
         theme::etched(ui);
         // OpenCoolScan addition, always visible: works on silver B&W film, where ICE cannot
         ui.label(
@@ -1282,6 +1264,55 @@ impl App {
 }
 
 impl App {
+    /// OpenCoolScan's "Shadows/Highlights" palette: the two Amounts, and with "Show more
+    /// options" their tonal width and radius, the colour and the midtone contrast.
+    fn p_shadows_highlights(&mut self, ui: &mut Ui) {
+        let on = self.st.enables.shadows_highlights;
+        let more = self.sh_more;
+        let sh = &mut self.st.proc.shadows_highlights;
+        for (title, r) in [
+            ("Shadows", &mut sh.shadows),
+            ("Highlights", &mut sh.highlights),
+        ] {
+            theme::label(ui, title);
+            let mut a = (r.amount * 100.0).round();
+            if nslider(ui, "Amount:", &mut a, 0.0..=100.0, 1.0, 0, "%", on) {
+                r.amount = a / 100.0;
+            }
+            if more {
+                let mut t = (r.tone * 100.0).round();
+                if nslider(ui, "Tone:", &mut t, 0.0..=100.0, 1.0, 0, "%", on) {
+                    r.tone = t / 100.0;
+                }
+                nslider(ui, "Radius:", &mut r.radius, 1.0..=1000.0, 1.0, 0, "px", on);
+            }
+        }
+        if more {
+            theme::label(ui, "Adjustments");
+            let mut c = (sh.color * 100.0).round();
+            if nslider(ui, "Color:", &mut c, -100.0..=100.0, 1.0, 0, "", on) {
+                sh.color = c / 100.0;
+            }
+            let mut m = (sh.midtone_contrast * 100.0).round();
+            if nslider(ui, "Midtone:", &mut m, -100.0..=100.0, 1.0, 0, "", on) {
+                sh.midtone_contrast = m / 100.0;
+            }
+        }
+        ui.horizontal(|ui| {
+            ui.add_space(20.0);
+            ui.checkbox(
+                &mut self.sh_more,
+                egui::RichText::new("Show more options").color(theme::pal().text_dim),
+            )
+            .on_hover_text(
+                "Tone: how far into the midtones each acts. Radius: the size of the \
+                 neighbourhood that decides what is a shadow or a highlight, in pixels of a \
+                 full-resolution scan (the preview is scaled to match). Color: saturation of \
+                 the adjusted areas. Midtone: contrast of the midtones.",
+            );
+        });
+    }
+
     /// OpenCoolScan's "HDR / Dodge & Burn" palette: exposure fusion of HDR scans and the
     /// dodge & burn brush of image windows.
     fn p_local(&mut self, ui: &mut Ui) {

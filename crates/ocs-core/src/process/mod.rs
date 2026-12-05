@@ -11,6 +11,7 @@ pub mod local;
 pub mod planes;
 pub mod register;
 pub mod scratch;
+pub mod shadows;
 
 use rayon::prelude::*;
 
@@ -21,6 +22,7 @@ pub use film::FilmType;
 pub use hdr::RawScan;
 pub use local::Stroke;
 pub use planes::Planes;
+pub use shadows::ShadowsHighlights;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum DustMode {
@@ -83,9 +85,8 @@ pub struct ProcessSettings {
     pub despot: bool,
     /// GEM-like grain reduction 0..1.
     pub grain: f32,
-    /// DEE-like shadow lift / highlight compression 0..1.
-    pub shadows: f32,
-    pub highlights: f32,
+    /// Shadows/Highlights: local lift of the dark areas, compression of the bright ones.
+    pub shadows_highlights: ShadowsHighlights,
     pub brightness: f32,
     pub contrast: f32,
     pub gamma: f32,
@@ -141,8 +142,7 @@ impl Default for ProcessSettings {
             scratch_polarity: scratch::Polarity::Both,
             despot: false,
             grain: 0.0,
-            shadows: 0.0,
-            highlights: 0.0,
+            shadows_highlights: ShadowsHighlights::default(),
             brightness: 0.0,
             contrast: 0.0,
             gamma: 1.0,
@@ -458,7 +458,7 @@ pub fn finish_cancellable(
     enhance::restore_colors(&mut p, s.restore_colors);
     let grain_sigma = (res_x as f32 / 2900.0 * 2.0).max(1.0);
     enhance::reduce_grain(&mut p, s.grain, grain_sigma);
-    enhance::shadow_highlight(&mut p, s.shadows, s.highlights);
+    shadows::apply(&mut p, &s.shadows_highlights, res_x);
     enhance::tone(&mut p, s.brightness, s.contrast, s.gamma, &s.curve);
     enhance::channel_curves(&mut p, &s.channel_curves);
     enhance::color_balance(&mut p, s.color_balance);

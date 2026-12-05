@@ -1,4 +1,4 @@
-//! Image enhancements comparable to Nikon Scan's "Digital ROC / GEM / DEE",
+//! Image enhancements comparable to Nikon Scan's "Digital ROC / GEM",
 //! curves and unsharp mask. Independent implementations (the originals are
 //! proprietary Applied Science Fiction / Kodak algorithms).
 
@@ -77,8 +77,9 @@ pub fn reduce_grain(img: &mut Planes, amount: f32, sigma: f32) {
     });
 }
 
-/// Self-guided filter (He et al.), radius from sigma, regularisation `eps`.
-fn guided_self(p: &[f32], w: usize, h: usize, sigma: f32, eps: f32) -> Vec<f32> {
+/// Self-guided filter (He et al.), radius from sigma, regularisation `eps`: an
+/// edge-preserving blur (steps much larger than `sqrt(eps)` are kept).
+pub(super) fn guided_self(p: &[f32], w: usize, h: usize, sigma: f32, eps: f32) -> Vec<f32> {
     let r = sigma.round().max(1.0) as usize;
     let mean = super::planes::box_blur(p, w, h, r);
     let sq: Vec<f32> = p.par_iter().map(|v| v * v).collect();
@@ -102,41 +103,6 @@ fn guided_self(p: &[f32], w: usize, h: usize, sigma: f32, eps: f32) -> Vec<f32> 
         .zip(ma.par_iter().zip(mb.par_iter()))
         .map(|(&v, (&a, &b))| a * v + b)
         .collect()
-}
-
-/// DEE-like shadow/highlight adjustment using a large-scale luminance estimate.
-/// `shadows` and `highlights` in 0..1.
-pub fn shadow_highlight(img: &mut Planes, shadows: f32, highlights: f32) {
-    if shadows <= 0.0 && highlights <= 0.0 {
-        return;
-    }
-    let (w, h) = (img.width, img.height);
-    let l = img.luma();
-    let sigma = (w.max(h) as f32 / 60.0).max(4.0);
-    let base = gauss_blur(&l, w, h, sigma);
-    let gain: Vec<f32> = base
-        .par_iter()
-        .map(|&b| {
-            let s = shadows * (1.0 - b).powi(3) * 1.5; // lift dark areas
-            let hgl = highlights * b.powi(3) * 0.6; // compress bright areas
-            (1.0 + s) * (1.0 - hgl)
-        })
-        .collect();
-    let nc = img.channels().min(3);
-    for c in 0..nc {
-        img.c[c]
-            .par_iter_mut()
-            .zip(gain.par_iter())
-            .for_each(|(v, &g)| {
-                // apply in a way that keeps whites from blowing: soft clip
-                let x = *v * g;
-                *v = if x > 0.9 {
-                    0.9 + 0.1 * (1.0 - (-(x - 0.9) * 10.0).exp())
-                } else {
-                    x
-                };
-            });
-    }
 }
 
 /// Unsharp mask. `amount` (0..3), `radius` sigma in pixels, `threshold` 0..0.1.

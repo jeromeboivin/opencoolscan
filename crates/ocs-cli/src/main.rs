@@ -10,7 +10,8 @@ use ocs_core::develop::{Develop, FilmKind as EditFilm, ToolEnables};
 use ocs_core::document::Descriptive;
 use ocs_core::library;
 use ocs_core::output::{self, Format};
-use ocs_core::process::{self, Curve, DustMode, FilmType, ProcessSettings};
+use ocs_core::process::shadows::ToneRange;
+use ocs_core::process::{self, Curve, DustMode, FilmType, ProcessSettings, ShadowsHighlights};
 use ocs_core::scanner::{AreaMm, AutoExposure, Exposure, Focus, Progress, ScanParams, Scanner};
 use ocs_core::sim::{FilmKind, SimConfig};
 use ocs_core::{transport, workflow, RawImage};
@@ -336,12 +337,30 @@ struct ProcArgs {
     /// Grain reduction (0..1).
     #[arg(long, default_value_t = 0.0)]
     grain: f32,
-    /// Shadow lift (0..1).
+    /// Shadows/Highlights: lift of the dark areas (Amount 0..1, 0 = off).
     #[arg(long, default_value_t = 0.0)]
     shadows: f32,
-    /// Highlight compression (0..1).
+    /// Shadows tonal width (0..1): how far into the midtones the lift reaches.
+    #[arg(long, default_value_t = 0.5)]
+    shadows_tone: f32,
+    /// Shadows radius in pixels of a full-resolution (2900 dpi) scan.
+    #[arg(long, default_value_t = 150.0)]
+    shadows_radius: f32,
+    /// Shadows/Highlights: darkening of the bright areas (Amount 0..1, 0 = off).
     #[arg(long, default_value_t = 0.0)]
     highlights: f32,
+    /// Highlights tonal width (0..1).
+    #[arg(long, default_value_t = 0.5)]
+    highlights_tone: f32,
+    /// Highlights radius in pixels of a full-resolution (2900 dpi) scan.
+    #[arg(long, default_value_t = 150.0)]
+    highlights_radius: f32,
+    /// Shadows/Highlights colour: saturation of the adjusted areas (-1..1).
+    #[arg(long, default_value_t = 0.2, allow_hyphen_values = true)]
+    sh_color: f32,
+    /// Shadows/Highlights midtone contrast (-1..1).
+    #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+    midtone_contrast: f32,
     #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
     brightness: f32,
     #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
@@ -384,7 +403,6 @@ impl ProcArgs {
             enables: ToolEnables {
                 ice: proc.dust != DustMode::Off,
                 post_processing: proc.restore_colors > 0.0 || proc.grain > 0.0,
-                dee: proc.shadows > 0.0 || proc.highlights > 0.0,
                 ..Default::default()
             },
             film_kind: match self.film {
@@ -417,8 +435,20 @@ impl ProcArgs {
             unscratch: self.unscratch,
             despot: self.despot,
             grain: self.grain,
-            shadows: self.shadows,
-            highlights: self.highlights,
+            shadows_highlights: ShadowsHighlights {
+                shadows: ToneRange {
+                    amount: self.shadows,
+                    tone: self.shadows_tone,
+                    radius: self.shadows_radius,
+                },
+                highlights: ToneRange {
+                    amount: self.highlights,
+                    tone: self.highlights_tone,
+                    radius: self.highlights_radius,
+                },
+                color: self.sh_color,
+                midtone_contrast: self.midtone_contrast,
+            },
             brightness: self.brightness,
             contrast: self.contrast,
             gamma: self.gamma,

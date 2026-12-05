@@ -50,8 +50,8 @@ pub struct ToolEnables {
     pub ice: bool,
     /// "Enable Post Processing" (Digital ROC / GEM).
     pub post_processing: bool,
-    /// "Enable Digital DEE".
-    pub dee: bool,
+    /// Shadows/Highlights (OpenCoolScan).
+    pub shadows_highlights: bool,
     /// HDR fusion and dodge & burn strokes (OpenCoolScan).
     pub local: bool,
 }
@@ -65,7 +65,7 @@ impl Default for ToolEnables {
             lch: true,
             ice: false,
             post_processing: false,
-            dee: false,
+            shadows_highlights: true,
             local: true,
         }
     }
@@ -126,9 +126,8 @@ pub fn effective(e: &Develop, natural: bool) -> ProcessSettings {
             s.restore_colors = 0.0;
             s.grain = 0.0;
         }
-        if !en.dee {
-            s.shadows = 0.0;
-            s.highlights = 0.0;
+        if !en.shadows_highlights {
+            s.shadows_highlights = Default::default();
         }
         if !en.curves {
             s.curve = Default::default();
