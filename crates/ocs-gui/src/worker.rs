@@ -12,7 +12,7 @@ use ocs_core::library;
 use ocs_core::output::Format;
 use ocs_core::process::{self, RawScan};
 use ocs_core::protocol::{Capabilities, Model};
-use ocs_core::scanner::{Progress, ScanParams, Scanner};
+use ocs_core::scanner::{Exposure, Progress, ScanParams, Scanner};
 use ocs_core::sim::SimConfig;
 use ocs_core::{transport, workflow, RawImage};
 
@@ -63,13 +63,16 @@ pub struct ScanJob {
 pub struct FrameJob {
     pub frame: u32,
     /// How the frame is scanned: its exposure (analog gain included), auto exposure mode
-    /// and focus. An exposure and focus measured earlier are used as they are with
-    /// `AutoExposure::Off` and `Focus::Manual`.
+    /// and focus.
     pub params: ScanParams,
     /// HDR: EV step of the exposure bracket (0 = a single exposure).
     pub hdr_ev: f32,
     /// The edit the new scan starts from (processed with it, stored in its sidecar).
     pub develop: Develop,
+    /// The exposure and focus measured at the frame's preview: when given, the scan uses
+    /// them (`params`' analog gain on top) instead of the auto exposure and focus of
+    /// `params`, with no metering or focusing pass. An HDR bracket is built around it.
+    pub locked: Option<Measured>,
 }
 
 /// Previews of frames, one after the other, each at preview resolution.
@@ -85,6 +88,50 @@ pub struct FramePreview {
     pub params: ScanParams,
     /// `hdr_ev` > 0: also scan the HDR bracket (-ev, metered, +ev).
     pub hdr_ev: f32,
+}
+
+/// The exposure and focus measured during a frame's preview (auto exposure and autofocus
+/// as the preview preferences ask), kept with the frame so that its scan matches the
+/// preview: the scan reuses them instead of metering and focusing again.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Measured {
+    /// The metered exposure, without the analog gain (applied on top at scan time).
+    pub exposure: Exposure,
+    /// The focus position.
+    pub focus: u32,
+}
+
+impl Measured {
+    /// What `s` measured for the preview it just scanned with `asked` (`bracket`: as an
+    /// HDR bracket).
+    fn of(s: &Scanner, bracket: Option<&RawScan>, asked: &ScanParams) -> Measured {
+        let e = match bracket {
+            Some(b) => library::metered_exposure(s, b),
+            None => s.last_scan_exposure,
+        }
+        .unwrap_or(asked.exposure);
+        Measured {
+            exposure: Exposure {
+                gain: [1.0; 3],
+                ..e
+            },
+            focus: s.focus_position,
+        }
+    }
+
+    /// `p` with this exposure and focus instead of its auto exposure and focus, its
+    /// analog gain applied on top as after an auto exposure.
+    pub fn apply(&self, p: &ScanParams) -> ScanParams {
+        ScanParams {
+            exposure: Exposure {
+                gain: p.exposure.gain,
+                ..self.exposure
+            },
+            auto_exposure: ocs_core::AutoExposure::Off,
+            focus: ocs_core::Focus::Manual(self.focus),
+            ..p.clone()
+        }
+    }
 }
 
 /// Every scan is saved at once: its raw DNGs and sidecar in `raw_dir`, its export at
@@ -113,6 +160,8 @@ pub enum Event {
         raw: RawImage,
         /// Every exposure, when the preview was scanned as an HDR bracket.
         bracket: Option<Box<RawScan>>,
+        /// The exposure (the bracket's base) and focus the preview was scanned with.
+        measured: Measured,
     },
     Thumb {
         frame: u32,
@@ -324,6 +373,7 @@ fn preview(
         send(Event::Preview {
             frame,
             raw: scan.base().clone(),
+            measured: Measured::of(s, Some(&scan), &p),
             bracket: Some(Box::new(scan)),
         });
     } else {
@@ -337,6 +387,7 @@ fn preview(
             frame,
             raw,
             bracket: None,
+            measured: Measured::of(s, None, &p),
         });
     }
     Ok(())
@@ -453,10 +504,22 @@ pub fn scan_frames(
 ) -> anyhow::Result<()> {
     let n = job.frames.len().max(1) as f32;
     for (k, fj) in job.frames.iter().enumerate() {
-        let (frame, params) = (fj.frame, &fj.params);
+        let frame = fj.frame;
         let span = 1.0 / n / job.passes.max(1) as f32;
         send(Event::Status(format!("Performing Scan... (frame {frame})")));
         send(Event::Log(format!("Scan of frame {frame} started.")));
+        let locked = fj.locked.map(|m| m.apply(&fj.params));
+        if let Some(m) = &fj.locked {
+            let e = m.exposure;
+            send(Event::Log(format!(
+                "Frame {frame}: exposure and focus from preview (r={:.0} g={:.0} b={:.0}, focus {}), no metering pass.",
+                e.r * e.multiplier,
+                e.g * e.multiplier,
+                e.b * e.multiplier,
+                m.focus
+            )));
+        }
+        let params = locked.as_ref().unwrap_or(&fj.params);
         let res = (|| -> anyhow::Result<()> {
             let raw = if fj.hdr_ev > 0.0 {
                 // three exposures, each with its passes
@@ -572,8 +635,8 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
 
-    use ocs_core::document::Document;
-    use ocs_core::scanner::{AutoExposure, Focus};
+    use ocs_core::document::{Document, ScanInfo};
+    use ocs_core::scanner::{AutoExposure, Exposure, Focus};
     use ocs_core::sim::{open_sim, SimConfig};
 
     /// One frame of a batch, scanned small and fast.
@@ -593,6 +656,7 @@ mod tests {
             params,
             hdr_ev,
             develop,
+            locked: None,
         }
     }
 
@@ -731,6 +795,283 @@ mod tests {
                 .any(|e| matches!(e, Event::Status(s) if s.contains(t)))
         };
         assert!(status("frame 1/5") && status("frame 5/5"));
+    }
+
+    /// A preview job of `frames` that meters (scanner auto exposure with white balance)
+    /// and focuses each frame, as Preferences > Preview may ask.
+    fn metering_preview_job(frames: &[u32], hdr_ev: f32) -> PreviewJob {
+        let mut job = preview_job(frames);
+        for fp in &mut job.frames {
+            fp.params.auto_exposure = AutoExposure::WhiteBalance;
+            fp.params.focus = Focus::AutoCentre;
+            fp.hdr_ev = hdr_ev;
+        }
+        job
+    }
+
+    /// The exposure and focus each preview of `events` reports, by frame.
+    fn measured(events: &[Event]) -> Vec<(u32, Measured)> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Preview {
+                    frame, measured, ..
+                } => Some((*frame, *measured)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn preview_events(s: &mut Scanner, job: &PreviewJob) -> Vec<Event> {
+        let events = RefCell::new(vec![]);
+        let send = |e: Event| events.borrow_mut().push(e);
+        preview_frames(s, job, &send, &AtomicBool::new(false)).unwrap();
+        events.into_inner()
+    }
+
+    #[test]
+    fn a_preview_reports_the_exposure_and_focus_it_measured() {
+        let mut s = Scanner::open(Box::new(open_sim(SimConfig::default()))).unwrap();
+        let ev = preview_events(&mut s, &metering_preview_job(&[2], 0.0));
+        let m = measured(&ev);
+        assert_eq!(m.len(), 1);
+        let (frame, m) = m[0];
+        assert_eq!(frame, 2);
+        // the simulator's autofocus lands on 287
+        assert_eq!(m.focus, 287);
+        // the scanner's auto exposure, not the exposure the preview was asked for
+        let asked = Exposure::default();
+        assert!(m.exposure.r != asked.r && m.exposure.b != asked.b, "{m:?}");
+        assert_eq!(
+            m.exposure.gain, [1.0; 3],
+            "measured without the analog gain"
+        );
+    }
+
+    #[test]
+    fn an_hdr_preview_reports_the_metered_exposure_of_its_bracket() {
+        let mut s = Scanner::open(Box::new(open_sim(SimConfig::default()))).unwrap();
+        let single = measured(&preview_events(&mut s, &metering_preview_job(&[3], 0.0)))[0].1;
+        let hdr = measured(&preview_events(&mut s, &metering_preview_job(&[3], 1.0)))[0].1;
+        assert_eq!(hdr, single);
+    }
+
+    /// A frame of a scan job that meters and focuses at scan time unless `locked`.
+    fn metering_frame_job(
+        frame: u32,
+        hdr_ev: f32,
+        gain: f64,
+        locked: Option<Measured>,
+    ) -> FrameJob {
+        let mut fj = frame_job(frame, hdr_ev, gain, Develop::default());
+        fj.params.auto_exposure = AutoExposure::WhiteBalance;
+        fj.params.focus = Focus::AutoCentre;
+        fj.locked = locked;
+        fj
+    }
+
+    /// Scan `frames` (saved under `dir`); the events, and how the metered exposure of
+    /// each frame was scanned (from its DNG), by frame number.
+    fn scan_events(
+        s: &mut Scanner,
+        frames: Vec<FrameJob>,
+        dir: &std::path::Path,
+    ) -> (Vec<Event>, Vec<(u32, ScanInfo)>) {
+        std::fs::remove_dir_all(dir).ok();
+        let raw_dir = dir.join("raw");
+        let numbers: Vec<u32> = frames.iter().map(|f| f.frame).collect();
+        let job = ScanJob {
+            frames,
+            passes: 1,
+            meta: Descriptive::default(),
+            save: SaveSpec {
+                paths: numbers
+                    .iter()
+                    .map(|f| dir.join(format!("frame{f}.tif")))
+                    .collect(),
+                raw_dir: raw_dir.clone(),
+                format: Format::Tiff8,
+                jpeg_quality: 90,
+                replace: false,
+            },
+            stop_on_errors: true,
+        };
+        let events = RefCell::new(vec![]);
+        let send = |e: Event| events.borrow_mut().push(e);
+        scan_frames(s, &job, &send, &AtomicBool::new(false)).unwrap();
+        let infos = numbers
+            .iter()
+            .map(|&f| {
+                let stem = format!("frame{f}");
+                let doc = Document::load(&library::sidecar_path(&raw_dir, &stem)).unwrap();
+                let metered = doc.exposures.iter().find(|x| x.ev == 0.0).unwrap();
+                (f, library::scan_info(&raw_dir.join(&metered.file)).unwrap())
+            })
+            .collect();
+        std::fs::remove_dir_all(dir).ok();
+        (events.into_inner(), infos)
+    }
+
+    /// The status and log lines of the scan of `frame`, from its start to its end.
+    fn lines_of_frame(events: &[Event], frame: u32) -> Vec<String> {
+        let start = format!("Scan of frame {frame} started.");
+        let mut on = false;
+        let mut out = vec![];
+        for e in events {
+            let line = match e {
+                Event::Status(l) | Event::Log(l) => l,
+                _ => continue,
+            };
+            if line.starts_with("Scan of frame ") && line.ends_with(" started.") {
+                on = *line == start;
+            }
+            if on {
+                out.push(line.clone());
+            }
+        }
+        out
+    }
+
+    fn metered_or_focused(lines: &[String]) -> bool {
+        lines
+            .iter()
+            .any(|l| l.contains("measuring exposure") || l.contains("focusing"))
+    }
+
+    #[test]
+    fn a_previewed_frame_is_scanned_with_the_exposure_and_focus_of_its_preview() {
+        let dir = std::env::temp_dir().join(format!("ocs-gui-lock1-{}", std::process::id()));
+        let mut s = Scanner::open(Box::new(open_sim(SimConfig::default()))).unwrap();
+        let (_, m) = measured(&preview_events(&mut s, &metering_preview_job(&[2], 0.0)))[0];
+        // something else moved the focus since
+        s.set_focus(100).unwrap();
+
+        let (events, infos) =
+            scan_events(&mut s, vec![metering_frame_job(2, 0.0, 1.5, Some(m))], &dir);
+        let lines = lines_of_frame(&events, 2);
+        assert!(!metered_or_focused(&lines), "no metering pass: {lines:#?}");
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("exposure and focus from preview")),
+            "{lines:#?}"
+        );
+        let info = &infos[0].1;
+        let e = m.exposure;
+        assert_eq!(info.exposure, [1.0, e.r as f32, e.g as f32, e.b as f32]);
+        assert_eq!(info.analog_gain, [1.5; 3], "the analog gain applies on top");
+        assert_eq!(info.focus_position, m.focus);
+    }
+
+    /// Slides, frame 6 left unexposed: the auto exposure of frame 6 differs from the
+    /// others'.
+    fn slides_with_a_blank_frame_6() -> Scanner {
+        Scanner::open(Box::new(open_sim(SimConfig {
+            film: ocs_core::sim::FilmKind::Slide,
+            exposed_frames: 5,
+            ..SimConfig::default()
+        })))
+        .unwrap()
+    }
+
+    fn exposure_of(info: &ScanInfo) -> [f32; 3] {
+        [info.exposure[1], info.exposure[2], info.exposure[3]]
+    }
+
+    fn rgb(m: &Measured) -> [f32; 3] {
+        [
+            m.exposure.r as f32,
+            m.exposure.g as f32,
+            m.exposure.b as f32,
+        ]
+    }
+
+    #[test]
+    fn frames_previewed_with_different_exposures_are_each_scanned_with_their_own() {
+        let dir = std::env::temp_dir().join(format!("ocs-gui-lock2-{}", std::process::id()));
+        let mut s = slides_with_a_blank_frame_6();
+        let m = measured(&preview_events(&mut s, &metering_preview_job(&[2, 6], 0.0)));
+        let (two, six) = (m[0].1, m[1].1);
+        assert_ne!(rgb(&two), rgb(&six), "the two frames measure differently");
+
+        let (events, infos) = scan_events(
+            &mut s,
+            vec![
+                metering_frame_job(2, 0.0, 1.0, Some(two)),
+                metering_frame_job(6, 0.0, 1.0, Some(six)),
+            ],
+            &dir,
+        );
+        for f in [2, 6] {
+            let lines = lines_of_frame(&events, f);
+            assert!(!metered_or_focused(&lines), "frame {f}: {lines:#?}");
+        }
+        assert_eq!(exposure_of(&infos[0].1), rgb(&two));
+        assert_eq!(exposure_of(&infos[1].1), rgb(&six));
+    }
+
+    #[test]
+    fn a_frame_never_previewed_is_metered_and_focused_at_scan_time() {
+        let dir = std::env::temp_dir().join(format!("ocs-gui-lock3-{}", std::process::id()));
+        let mut s = slides_with_a_blank_frame_6();
+        let (_, two) = measured(&preview_events(&mut s, &metering_preview_job(&[2], 0.0)))[0];
+        // frame 6 measured as it would be at its preview
+        let (_, six) = measured(&preview_events(&mut s, &metering_preview_job(&[6], 0.0)))[0];
+
+        let (events, infos) = scan_events(
+            &mut s,
+            vec![
+                metering_frame_job(2, 0.0, 1.0, Some(two)),
+                metering_frame_job(6, 0.0, 1.0, None),
+            ],
+            &dir,
+        );
+        let lines = lines_of_frame(&events, 6);
+        assert!(metered_or_focused(&lines), "frame 6 is metered: {lines:#?}");
+        assert!(
+            !lines.iter().any(|l| l.contains("from preview")),
+            "{lines:#?}"
+        );
+        assert_eq!(
+            exposure_of(&infos[1].1),
+            rgb(&six),
+            "its own exposure, not frame 2's"
+        );
+        assert_eq!(infos[1].1.auto_exposure, "WhiteBalance");
+    }
+
+    #[test]
+    fn an_hdr_frame_brackets_around_the_exposure_of_its_preview() {
+        let dir = std::env::temp_dir().join(format!("ocs-gui-lock4-{}", std::process::id()));
+        let mut s = slides_with_a_blank_frame_6();
+        let (_, three) = measured(&preview_events(&mut s, &metering_preview_job(&[3], 1.0)))[0];
+
+        let (events, infos) = scan_events(
+            &mut s,
+            vec![metering_frame_job(3, 1.0, 1.0, Some(three))],
+            &dir,
+        );
+        let lines = lines_of_frame(&events, 3);
+        assert!(!metered_or_focused(&lines), "{lines:#?}");
+        // the bracket's base is the preview's exposure (the others are at -1 / +1 EV)
+        assert_eq!(exposure_of(&infos[0].1), rgb(&three));
+        assert_eq!(infos[0].1.exposure[0], 1.0);
+    }
+
+    #[test]
+    fn a_locked_frame_across_two_holder_slots_keeps_its_exposure_in_both_pieces() {
+        let dir = std::env::temp_dir().join(format!("ocs-gui-lock5-{}", std::process::id()));
+        let mut s = slides_with_a_blank_frame_6();
+        let (_, two) = measured(&preview_events(&mut s, &metering_preview_job(&[2], 0.0)))[0];
+        // the last auto exposure the scanner ran is frame 6's
+        let (_, six) = measured(&preview_events(&mut s, &metering_preview_job(&[6], 0.0)))[0];
+        assert_ne!(rgb(&two), rgb(&six));
+
+        let mut fj = metering_frame_job(2, 0.0, 1.5, Some(two));
+        fj.params.offset_mm = 2.0; // runs into slot 3
+        let (_, infos) = scan_events(&mut s, vec![fj], &dir);
+        assert_eq!(exposure_of(&infos[0].1), rgb(&two));
+        assert_eq!(infos[0].1.analog_gain, [1.5; 3]);
     }
 
     #[test]

@@ -702,7 +702,8 @@ impl App {
     }
 
     /// Move frame `frame` by `delta_mm` along the film: frame 1 moves the whole strip (as
-    /// Nikon Scan's first-frame offset), the others move alone.
+    /// Nikon Scan's first-frame offset), the others move alone. The frames moved lose
+    /// their previews, and the exposure and focus measured there.
     pub fn nudge_frame(&mut self, frame: u32, delta_mm: f64) {
         if delta_mm == 0.0 {
             return;
@@ -712,12 +713,16 @@ impl App {
             self.previews.clear();
             self.real_previews.clear();
             self.covers.clear();
+            for f in 1..=self.n_frames() {
+                self.frame_states.unlock(f);
+            }
         } else {
             let o = self.frame_offsets.entry(frame).or_insert(0.0);
             *o = (*o + delta_mm).clamp(-10.0, 10.0);
             self.previews.remove(&frame);
             self.real_previews.remove(&frame);
             self.covers.remove(&frame);
+            self.frame_states.unlock(frame);
         }
         self.rebuild_strip_thumbs();
     }
@@ -1289,7 +1294,7 @@ impl App {
             .enumerate()
             .map(|(i, (f, fs))| {
                 let mut params = self.frame_scan_params(*f, fs, ctx);
-                // refocus each frame only if the preferences ask for it
+                // refocus each frame not previewed only if the preferences ask for it
                 if i > 0 && !self.st.prefs.batch.before.autofocus {
                     params.focus = Focus::Keep;
                 }
@@ -1300,6 +1305,9 @@ impl App {
                     // brush strokes, crop and straightening belong to an image, not to
                     // new scans
                     develop: fs.edit.for_new_scan(),
+                    // a frame previewed is scanned with the exposure and focus of its
+                    // preview; the others are metered and focused now
+                    locked: self.frame_states.locked(*f),
                 }
             })
             .collect();
@@ -1532,7 +1540,10 @@ impl App {
                     frame,
                     raw,
                     bracket,
+                    measured,
                 } => {
+                    // the frame's scan reuses the exposure and focus of its preview
+                    self.frame_states.lock(frame, measured);
                     match bracket {
                         Some(b) => {
                             self.preview_hdr.insert(frame, *b);

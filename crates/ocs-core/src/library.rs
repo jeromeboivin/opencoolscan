@@ -241,6 +241,21 @@ pub fn save_scan(
     Ok((sidecar, doc))
 }
 
+/// The metered exposure (auto exposure resolved, analog gain included) `raw` was
+/// scanned with, just after scanning it: the exposure of a single scan, the base of an
+/// HDR bracket.
+pub fn metered_exposure(
+    s: &crate::scanner::Scanner,
+    raw: &RawScan,
+) -> Option<crate::scanner::Exposure> {
+    let mut e = s.last_scan_exposure?;
+    // after a bracket, the last exposure is the lightest one
+    if let Some(&last) = raw.ev.last().filter(|_| raw.is_hdr()) {
+        e.multiplier /= 2f64.powf(last as f64);
+    }
+    Some(e)
+}
+
 /// How a frame was just scanned by `s` with `p` (the metered exposure's values), for
 /// its DNGs.
 pub fn scan_info_of(
@@ -250,11 +265,7 @@ pub fn scan_info_of(
     passes: u32,
 ) -> ScanInfo {
     use crate::scanner::{AutoExposure, Focus};
-    let mut e = s.last_scan_exposure.unwrap_or(p.exposure);
-    // after a bracket, the last exposure is the lightest one
-    if let Some(&last) = raw.ev.last().filter(|_| raw.is_hdr()) {
-        e.multiplier /= 2f64.powf(last as f64);
-    }
+    let e = metered_exposure(s, raw).unwrap_or(p.exposure);
     let img = raw.base();
     ScanInfo {
         scanner: s.inquiry.product.trim().to_string(),

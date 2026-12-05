@@ -15,17 +15,24 @@
 //! frames, all but the one shown, which keeps the palette's), a frame never previewed is
 //! scanned without it, and a frame shown without settings of its own takes the palette's
 //! when it is left with HDR on, so that the choice stays with it.
+//!
+//! Each preview locks the exposure and focus it measured to its frame: the frame's scan
+//! reuses them, so that it matches the preview. The lock is not a setting: it never goes
+//! to another frame.
 
 use std::collections::BTreeMap;
 
 use crate::settings::{FrameSettings, GuiSettings};
 use crate::sync::{self, Control};
+use crate::worker::Measured;
 
 /// What is kept for one frame.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FrameState {
     /// The frame's settings (stale while the frame is shown: the palette has them).
     pub settings: FrameSettings,
+    /// The exposure and focus measured at its last preview, reused for its scan.
+    pub locked: Option<Measured>,
 }
 
 impl FrameState {
@@ -33,6 +40,7 @@ impl FrameState {
     fn new(palette: &GuiSettings) -> FrameState {
         FrameState {
             settings: FrameSettings::of(palette),
+            locked: None,
         }
     }
 
@@ -45,6 +53,7 @@ impl FrameState {
                 hdr_ev: 0.0,
                 ..fs.clone()
             },
+            locked: None,
         }
     }
 }
@@ -176,6 +185,27 @@ impl FrameStates {
         }
     }
 
+    /// `frame`'s preview measured `m`: its scan will use it. Not kept for a frame
+    /// without a state (its preview was for a film that has gone since).
+    pub fn lock(&mut self, frame: u32, m: Measured) {
+        if let Some(s) = self.frames.get_mut(&frame) {
+            s.locked = Some(m);
+        }
+    }
+
+    /// The exposure and focus `frame` is scanned with, if its preview measured them.
+    pub fn locked(&self, frame: u32) -> Option<Measured> {
+        self.frames.get(&frame).and_then(|s| s.locked)
+    }
+
+    /// `frame`'s exposure and focus are no longer valid: it is metered and focused again
+    /// at its next preview or scan. Its settings stay.
+    pub fn unlock(&mut self, frame: u32) {
+        if let Some(s) = self.frames.get_mut(&frame) {
+            s.locked = None;
+        }
+    }
+
     /// The film changed (or its frames did): every frame's state goes.
     pub fn forget_film(&mut self) {
         self.frames.clear();
@@ -186,6 +216,7 @@ impl FrameStates {
 mod tests {
     use super::*;
     use crate::settings::GuiSettings;
+    use crate::worker::Measured;
 
     fn with_curve(st: &mut GuiSettings, mid: f32) {
         st.proc.curve.points = vec![(0.0, 0.0), (0.5, mid), (1.0, 1.0)];
@@ -447,5 +478,75 @@ mod tests {
         assert_eq!(four.hdr_ev, 0.0);
         assert_eq!(mid(&four), 0.6);
         assert_eq!(frames.settings_for(1, 1, &st).hdr_ev, 2.0);
+    }
+
+    fn measured(r: f64, focus: u32) -> Measured {
+        Measured {
+            exposure: ocs_core::Exposure {
+                r,
+                ..Default::default()
+            },
+            focus,
+        }
+    }
+
+    #[test]
+    fn each_previewed_frame_keeps_the_exposure_and_focus_of_its_preview_until_the_film_goes() {
+        let st = GuiSettings::default();
+        let mut frames = FrameStates::default();
+        frames.previewing(&[2, 6], 2, &st);
+        frames.lock(2, measured(900.0, 280));
+        frames.lock(6, measured(4000.0, 290));
+        assert_eq!(frames.locked(2), Some(measured(900.0, 280)));
+        assert_eq!(frames.locked(6), Some(measured(4000.0, 290)));
+        assert_eq!(frames.locked(4), None, "never previewed");
+        // a later preview measures again
+        frames.lock(2, measured(950.0, 281));
+        assert_eq!(frames.locked(2), Some(measured(950.0, 281)));
+        frames.forget_film();
+        assert_eq!(frames.locked(2), None);
+        assert_eq!(frames.locked(6), None);
+    }
+
+    #[test]
+    fn a_frame_without_a_state_is_not_locked() {
+        // its preview was for a film that went meanwhile
+        let mut frames = FrameStates::default();
+        frames.lock(3, measured(900.0, 280));
+        assert_eq!(frames.locked(3), None);
+    }
+
+    #[test]
+    fn neither_auto_sync_nor_copy_settings_carries_a_lock() {
+        let mut st = GuiSettings::default();
+        let mut frames = four_frames(&mut st); // frame 1 shown
+        frames.lock(1, measured(900.0, 280));
+        frames.lock(3, measured(2000.0, 300));
+        let before = FrameSettings::of(&st);
+        st.analog_ev[0] = 0.7;
+        frames.sync(&[1, 2, 3, 6], 1, &before, &FrameSettings::of(&st));
+        frames.copy_settings(&[1, 2, 3, 6], 1, &st);
+        assert_eq!(frames.locked(2), None);
+        assert_eq!(frames.locked(6), None);
+        assert_eq!(
+            frames.locked(3),
+            Some(measured(2000.0, 300)),
+            "keeps its own"
+        );
+        frames.show(1, 3, &mut st);
+        frames.show(3, 1, &mut st);
+        assert_eq!(frames.locked(1), Some(measured(900.0, 280)));
+    }
+
+    #[test]
+    fn unlocking_a_frame_leaves_the_others_and_its_settings() {
+        let mut st = GuiSettings::default();
+        let mut frames = four_frames(&mut st);
+        frames.lock(2, measured(900.0, 280));
+        frames.lock(3, measured(2000.0, 300));
+        frames.unlock(2);
+        assert_eq!(frames.locked(2), None);
+        assert_eq!(frames.locked(3), Some(measured(2000.0, 300)));
+        assert_eq!(frames.settings_for(2, 1, &st).analog_ev[0], 0.2);
     }
 }

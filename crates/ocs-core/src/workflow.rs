@@ -535,9 +535,11 @@ pub fn scan_span(
             Some(prev) => join_rows(&prev, &piece, y0_mm, cur, mm_per_row),
         });
         let end = cur + valid as f64 * mm_per_row;
-        // later pieces: same focus and exposure as the first one
+        // later pieces: same focus and exposure as the first one (the exposure it was
+        // scanned with, analog gain included: the last auto exposure run may be another
+        // frame's, or older)
         params.focus = crate::scanner::Focus::Keep;
-        if let Some(e) = sc.last_exposure {
+        if let Some(e) = sc.last_scan_exposure {
             params.exposure = e;
         }
         params.auto_exposure = crate::scanner::AutoExposure::Off;

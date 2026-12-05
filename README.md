@@ -96,7 +96,9 @@ windows, in a modern dark or light theme (View → Dark Theme). See
    palette values): clicking its vignette brings them back into the palette. With several
    frames selected, a change in the palette goes to all of them, that control only (auto
    sync); **Edit → Copy Settings to Selected Frames** gives them all the settings of the
-   frame shown. The crop marquee and HDR stay each frame's own. **Scanner →
+   frame shown. The crop marquee and HDR stay each frame's own. A previewed frame is
+   scanned with the exposure and focus measured at its preview, so the scan matches it;
+   frames never previewed are metered and focused when scanned. **Scanner →
    Detect Frames on Strip** (or Scanner Extras) finds the pictures actually on the strip,
    even when they straddle holder slots.
 4. **Preview**. Drag on the preview to crop; the zoom button previews the crop at a higher
