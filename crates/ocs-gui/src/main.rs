@@ -7,6 +7,7 @@ mod curves;
 mod dialogs;
 mod documents;
 mod docview;
+mod frame_state;
 mod palettes;
 mod prefs;
 mod scan_window;

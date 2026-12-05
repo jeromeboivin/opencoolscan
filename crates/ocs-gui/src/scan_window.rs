@@ -2,12 +2,14 @@
 //! left, thumbnail drawer, "Processed" / "Natural" preview tabs and the interactive help
 //! line at the bottom.
 
+use std::collections::BTreeMap;
+
 use eframe::egui::{
     self, Align2, Color32, ColorImage, FontId, Pos2, Rect, Sense, Stroke, StrokeKind,
     TextureOptions, Ui, Vec2,
 };
 
-use ocs_core::process::{self, DustMode};
+use ocs_core::process::{self, DustMode, ProcessSettings};
 
 use crate::app::{disp_to_src, src_to_disp, App, Crop, Cursor, PreviewTab};
 use crate::crop;
@@ -534,6 +536,7 @@ impl App {
                     .filter(|&r| r >= want)
                     .min()
                     .unwrap_or(caps.res_x_max);
+                self.frame_states.previewing(&[self.frame], &self.st);
                 self.progress_open = true;
                 self.pending_cover = c;
                 self.send(
@@ -1311,16 +1314,26 @@ impl App {
             });
             return;
         }
-        // vignettes are always landscape, like Nikon Scan's strip
-        let mut s = self.preview_settings(false);
-        s.rotate = crate::app::strip_rotation(self.st.proc.rotate);
-        s.dust = ocs_core::process::DustMode::Off;
-        s.unscratch = 0.0;
-        s.despot = false;
-        s.grain = 0.0;
+        // each vignette with its frame's own settings, always landscape like Nikon Scan's
+        // strip
+        let vignette = |f: u32| {
+            let mut s = self.frame_preview_settings(f, false);
+            s.rotate = crate::app::strip_rotation(s.rotate);
+            s.dust = ocs_core::process::DustMode::Off;
+            s.unscratch = 0.0;
+            s.despot = false;
+            s.grain = 0.0;
+            s
+        };
+        let settings: BTreeMap<u32, ProcessSettings> = self
+            .thumbs
+            .iter()
+            .filter(|(_, t)| t.dirty || t.tex.is_none())
+            .map(|(&f, _)| (f, vignette(f)))
+            .collect();
         for (f, t) in self.thumbs.iter_mut() {
-            if t.dirty || t.tex.is_none() {
-                let (img, _) = process::process(&t.raw, &s);
+            if let Some(s) = settings.get(f) {
+                let (img, _) = process::process(&t.raw, s);
                 t.tex = Some(ctx.load_texture(
                     format!("thumb{f}"),
                     ColorImage::from_rgba_unmultiplied(
@@ -1430,7 +1443,7 @@ impl App {
             if double {
                 // Nikon Scan: show the frame's preview, scanning it if it is not in the cache
                 self.selected = [f].into();
-                self.frame = f;
+                self.show_frame(f);
                 self.view = None;
                 if !self.real_previews.contains(&f) {
                     self.do_preview();
@@ -1440,14 +1453,15 @@ impl App {
                     self.selected.remove(&f);
                 }
                 if self.selected.len() == 1 {
-                    self.frame = *self.selected.iter().next().unwrap();
+                    let f = *self.selected.iter().next().unwrap();
+                    self.show_frame(f);
                 }
             } else if m.shift {
                 let (a, b) = (self.frame.min(f), self.frame.max(f));
                 self.selected = (a..=b).collect();
             } else {
                 self.selected = [f].into();
-                self.frame = f;
+                self.show_frame(f);
                 self.view = None;
             }
             self.proc_dirty = true;
@@ -1597,9 +1611,8 @@ impl App {
         }
         if resp.clicked() {
             if let Some(f) = resp.interact_pointer_pos().and_then(|h| frame_at(h.x)) {
-                self.frame = f;
+                self.show_frame(f);
                 self.selected = [f].into();
-                self.proc_dirty = true;
             }
         }
         if resp.drag_started() {
@@ -1608,7 +1621,7 @@ impl App {
                 .or(resp.interact_pointer_pos());
             if let Some(h) = origin {
                 if let Some(f) = frame_at(h.x) {
-                    self.frame = f;
+                    self.show_frame(f);
                     self.selected = [f].into();
                     self.strip_drag = Some((f, cur_off(self, f), h.x));
                 }

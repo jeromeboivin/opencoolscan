@@ -91,7 +91,9 @@ windows, in a modern dark or light theme (View → Dark Theme). See
 1. Insert the film holder. The scan window opens with the scanner's name in its title bar.
 2. Choose the film type (Positive, Neg (Color), Neg (Mono)) and the colour model.
 3. With the strip holder, open the thumbnail drawer (the tab at the left of the preview) to
-   pick frames; Ctrl+click or Shift+click selects several for a batch scan. **Scanner →
+   pick frames; Ctrl+click or Shift+click selects several for a batch preview or scan.
+   Each previewed frame keeps its own settings (palette, exposure, analog gain, Crop
+   palette values): clicking its vignette brings them back into the palette. **Scanner →
    Detect Frames on Strip** (or Scanner Extras) finds the pictures actually on the strip,
    even when they straddle holder slots.
 4. **Preview**. Drag on the preview to crop; the zoom button previews the crop at a higher

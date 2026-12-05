@@ -509,7 +509,6 @@ impl FrameSettings {
     }
 
     /// Show these frame settings in the scan window, leaving the scan-wide ones alone.
-    #[allow(dead_code)] // the scan window shows one set of settings for every frame so far
     pub fn store(&self, st: &mut GuiSettings) {
         st.proc = self.edit.proc.clone();
         st.enables = self.edit.enables;

@@ -21,6 +21,7 @@ use ocs_core::{workflow, RawImage};
 
 use crate::curves::{CurveCmd, EditorState};
 use crate::docview::{self, EditState};
+use crate::frame_state::FrameStates;
 use crate::settings::{self, film_type, FrameSettings, GuiSettings};
 use crate::theme::{self, Icon};
 use crate::worker::{self, Cmd, Event, FrameJob, FramePreview, PreviewJob, SaveSpec, ScanJob};
@@ -357,6 +358,8 @@ pub struct App {
     pub strip: Option<Strip>,
     /// Position adjustment of each frame (mm along the film), on top of `st.offset_mm`.
     pub frame_offsets: BTreeMap<u32, f64>,
+    /// Each frame's own settings (and, later, what was measured at its preview).
+    pub frame_states: FrameStates,
     /// Frames with a real preview (not just a vignette).
     pub real_previews: BTreeSet<u32>,
     /// Make the strip overview as soon as the scanner is idle (film just inserted).
@@ -463,6 +466,7 @@ impl App {
             doc_crop_drag: None,
             strip: None,
             frame_offsets: BTreeMap::new(),
+            frame_states: FrameStates::default(),
             real_previews: BTreeSet::new(),
             auto_overview: false,
             strip_edit: false,
@@ -718,11 +722,32 @@ impl App {
         self.rebuild_strip_thumbs();
     }
 
+    /// The settings each of `frames` is previewed or scanned with: its own, else the
+    /// palette's.
+    pub fn frame_settings_of(&self, frames: &[u32]) -> Vec<(u32, FrameSettings)> {
+        frames
+            .iter()
+            .map(|&f| (f, self.frame_states.settings_for(f, self.frame, &self.st)))
+            .collect()
+    }
+
+    /// Show frame `f` in the preview area: the frame shown keeps the palette's settings
+    /// and the palette shows `f`'s own (if it has any).
+    pub fn show_frame(&mut self, f: u32) {
+        if f != self.frame {
+            self.activate(Target::Scan);
+            self.frame_states.show(self.frame, f, &mut self.st);
+            self.frame = f;
+        }
+        self.proc_dirty = true;
+    }
+
     /// Forget everything about the film in the holder (new film, holder changed).
     pub fn forget_film(&mut self) {
         self.layout = None;
         self.strip = None;
         self.frame_offsets.clear();
+        self.frame_states.forget_film();
         self.previews.clear();
         self.real_previews.clear();
         self.covers.clear();
@@ -738,7 +763,15 @@ impl App {
 
     /// Settings for the on-screen preview (no IR kept; ICE only if the preferences say so).
     pub fn preview_settings(&self, natural: bool) -> ProcessSettings {
-        let mut s = self.effective_proc(natural);
+        self.frame_preview_settings(self.frame, natural)
+    }
+
+    /// Settings for the on-screen preview of `frame`: its own, or the palette's.
+    pub fn frame_preview_settings(&self, frame: u32, natural: bool) -> ProcessSettings {
+        let mut s = match self.frame_states.own_settings(frame, self.frame) {
+            Some(fs) => docview::effective(&fs.edit, natural),
+            None => self.effective_proc(natural),
+        };
         s.keep_ir = false;
         if !self.st.prefs.preview.digital_ice {
             s.dust = DustMode::Off;
@@ -995,11 +1028,9 @@ impl App {
             return;
         }
         let frames = self.scan_frames();
-        // each frame with its own settings: the ones shown in the scan window, for every
-        // frame
-        let shown = FrameSettings::of(&self.st);
-        let per_frame: Vec<(u32, FrameSettings)> =
-            frames.iter().map(|&f| (f, shown.clone())).collect();
+        // frames previewed for the first time take a copy of the palette
+        self.frame_states.previewing(&frames, &self.st);
+        let per_frame = self.frame_settings_of(&frames);
         let job = PreviewJob {
             frames: per_frame
                 .iter()
@@ -1039,6 +1070,7 @@ impl App {
         if !self.scanner_action() {
             return;
         }
+        self.frame_states.previewing(&[self.frame], &self.st);
         let mut params = self.scan_params(self.frame, Context::Preview);
         params.auto_exposure = if self.st.ae == AutoExposure::Off {
             AutoExposure::Smart
@@ -1063,6 +1095,7 @@ impl App {
             return;
         }
         self.previews.clear();
+        self.frame_states.forget_film();
         self.covers.clear();
         self.thumbs.clear();
         self.preview_tex = None;
@@ -1146,11 +1179,8 @@ impl App {
         } else {
             Context::Single
         };
-        // each frame with its own settings: the ones shown in the scan window, for every
-        // frame
-        let shown = FrameSettings::of(&self.st);
-        let per_frame: Vec<(u32, FrameSettings)> =
-            frames.iter().map(|&f| (f, shown.clone())).collect();
+        // each frame with its own settings; frames never previewed with the palette's
+        let per_frame = self.frame_settings_of(&frames);
         // every scan is saved: export, raw DNGs and sidecar
         let ext = ext_of(self.st.format);
         let out = self.st.out_dir.clone();
@@ -1238,6 +1268,7 @@ impl App {
 
     pub fn reconnect(&mut self) {
         self.previews.clear();
+        self.frame_states.forget_film();
         self.covers.clear();
         self.thumbs.clear();
         self.preview_tex = None;
@@ -1738,9 +1769,9 @@ impl App {
             "preview" => self.do_preview(),
             "thumbs" => self.do_thumbnails(),
             "frame" => {
-                self.frame = arg.parse().unwrap_or(1);
-                self.selected = [self.frame].into();
-                self.proc_dirty = true;
+                let f = arg.parse().unwrap_or(1);
+                self.show_frame(f);
+                self.selected = [f].into();
             }
             "select" => {
                 self.selected = arg.split(':').filter_map(|f| f.parse().ok()).collect();
@@ -1878,11 +1909,10 @@ impl App {
             "dblclick" => {
                 let f: u32 = arg.parse().unwrap_or(1);
                 self.selected = [f].into();
-                self.frame = f;
+                self.show_frame(f);
                 if !self.real_previews.contains(&f) {
                     self.do_preview();
                 }
-                self.proc_dirty = true;
             }
             "openraw" | "open" => self.open_any(PathBuf::from(arg)),
             "aspect" => {
@@ -2127,6 +2157,7 @@ impl App {
                         self.layout = None;
                         self.thumbs.clear();
                         self.previews.clear();
+                        self.frame_states.forget_film();
         self.covers.clear();
                         self.proc_dirty = true;
                         ui.close_menu();

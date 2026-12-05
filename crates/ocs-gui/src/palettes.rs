@@ -1137,6 +1137,7 @@ impl App {
                     self.layout = None;
                     self.thumbs.clear();
                     self.previews.clear();
+                    self.frame_states.forget_film();
         self.covers.clear();
                     self.proc_dirty = true;
                 }
