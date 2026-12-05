@@ -23,7 +23,7 @@ use crate::curves::{CurveCmd, EditorState};
 use crate::docview::{self, EditState};
 use crate::settings::{self, film_type, FrameSettings, GuiSettings};
 use crate::theme::{self, Icon};
-use crate::worker::{self, Cmd, Event, FrameJob, SaveSpec, ScanJob};
+use crate::worker::{self, Cmd, Event, FrameJob, FramePreview, PreviewJob, SaveSpec, ScanJob};
 
 /// Normalised crop rectangle in *scanner* (unrotated) coordinates, 0..1 of the frame.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -665,7 +665,36 @@ impl App {
             );
         }
         self.thumbs = thumbs;
+        // previewed frames keep their preview as vignette
+        let previewed: Vec<u32> = self.previews.keys().copied().collect();
+        for f in previewed {
+            self.preview_vignette(f);
+        }
         self.proc_dirty = true;
+    }
+
+    /// The vignette of `frame` becomes its preview of the whole frame (not a zoomed
+    /// one), brought down to the resolution of the strip overview.
+    fn preview_vignette(&mut self, frame: u32) {
+        if self.covers.get(&frame).is_some_and(|c| *c != Crop::FULL) {
+            return;
+        }
+        let Some(raw) = self.previews.get(&frame) else {
+            return;
+        };
+        let f = self
+            .strip
+            .as_ref()
+            .map_or(1, |s| raw.res_x / s.overview.res_x.max(1))
+            .max(1);
+        self.thumbs.insert(
+            frame,
+            Thumb {
+                raw: raw.downsample(f),
+                tex: None,
+                dirty: true,
+            },
+        );
     }
 
     /// Move frame `frame` by `delta_mm` along the film: frame 1 moves the whole strip (as
@@ -959,16 +988,39 @@ impl App {
 
     // ------------------------------------------------------------------ actions
 
+    /// The Preview button: previews the selected frames (or the current one) in turn;
+    /// the preview area stays on the frame shown.
     pub fn do_preview(&mut self) {
         if !self.scanner_action() {
             return;
         }
-        let params = self.scan_params(self.frame, Context::Preview);
+        let frames = self.scan_frames();
+        // each frame with its own settings: the ones shown in the scan window, for every
+        // frame
+        let shown = FrameSettings::of(&self.st);
+        let per_frame: Vec<(u32, FrameSettings)> =
+            frames.iter().map(|&f| (f, shown.clone())).collect();
+        let job = PreviewJob {
+            frames: per_frame
+                .iter()
+                .map(|(f, fs)| FramePreview {
+                    frame: *f,
+                    params: self.frame_scan_params(*f, fs, Context::Preview),
+                    hdr_ev: fs.hdr_ev,
+                })
+                .collect(),
+        };
         self.progress_open = true;
         self.pending_cover = Crop::FULL;
-        self.view = None;
-        let hdr_ev = self.st.hdr_ev;
-        self.send("Acquiring preview", Cmd::Preview { params, hdr_ev });
+        if frames.contains(&self.frame) {
+            self.view = None;
+        }
+        if frames.len() > 1 {
+            self.send("Batch preview", Cmd::Preview(job));
+            self.queue = frames.iter().map(|f| format!("Item {f} Preview")).collect();
+        } else {
+            self.send("Acquiring preview", Cmd::Preview(job));
+        }
     }
 
     pub fn do_autofocus(&mut self) {
@@ -996,8 +1048,14 @@ impl App {
         self.progress_open = true;
         self.pending_cover = Crop::FULL;
         self.view = None;
-        let hdr_ev = self.st.hdr_ev;
-        self.send("Auto exposure", Cmd::Preview { params, hdr_ev });
+        let job = PreviewJob {
+            frames: vec![FramePreview {
+                frame: self.frame,
+                params,
+                hdr_ev: self.st.hdr_ev,
+            }],
+        };
+        self.send("Auto exposure", Cmd::Preview(job));
     }
 
     pub fn do_eject(&mut self) {
@@ -1380,14 +1438,16 @@ impl App {
                             self.preview_hdr.remove(&frame);
                         }
                     }
+                    let cover = std::mem::replace(&mut self.pending_cover, Crop::FULL);
                     self.previews.insert(frame, raw);
                     self.real_previews.insert(frame);
-                    self.covers.insert(
-                        frame,
-                        std::mem::replace(&mut self.pending_cover, Crop::FULL),
-                    );
-                    self.frame = frame;
-                    self.proc_dirty = true;
+                    self.covers.insert(frame, cover);
+                    // the vignette turns into the preview of the whole frame
+                    self.preview_vignette(frame);
+                    // the preview area stays on the frame shown
+                    if frame == self.frame {
+                        self.proc_dirty = true;
+                    }
                 }
                 Event::Strip { frames, overview } => {
                     self.log

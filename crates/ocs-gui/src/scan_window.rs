@@ -312,9 +312,14 @@ impl App {
             ui.add_space((CONTROL_W - 2.0 * 58.0 - 18.0) / 2.0);
             let busy_preview = self.busy && self.task.contains("preview");
             let r = theme::round_button(ui, "Preview", ready, busy_preview);
+            let n = self.scan_frames().len();
             self.hint(
                 &r,
-                "Perform a preview scan and place the image into the Preview Area.",
+                &if n > 1 {
+                    format!("Preview the {n} selected frames.")
+                } else {
+                    "Perform a preview scan and place the image into the Preview Area.".into()
+                },
             );
             if r.clicked() {
                 self.do_preview();

@@ -28,11 +28,8 @@ pub enum Cmd {
     Autofocus {
         params: ScanParams,
     },
-    /// `hdr_ev` > 0: also scan the HDR bracket (-ev, metered, +ev).
-    Preview {
-        params: ScanParams,
-        hdr_ev: f32,
-    },
+    /// Previews of one frame or of several, one after the other.
+    Preview(PreviewJob),
     /// Preview of `params.area` at `params.dpi` (zoomed preview).
     PreviewArea {
         params: ScanParams,
@@ -73,6 +70,21 @@ pub struct FrameJob {
     pub hdr_ev: f32,
     /// The edit the new scan starts from (processed with it, stored in its sidecar).
     pub develop: Develop,
+}
+
+/// Previews of frames, one after the other, each at preview resolution.
+pub struct PreviewJob {
+    /// The frames to preview, in order, each with its own settings.
+    pub frames: Vec<FramePreview>,
+}
+
+/// One frame of a preview job, with its own settings.
+pub struct FramePreview {
+    pub frame: u32,
+    /// How the frame is scanned (its resolution is brought down to the preview's).
+    pub params: ScanParams,
+    /// `hdr_ev` > 0: also scan the HDR bracket (-ev, metered, +ev).
+    pub hdr_ev: f32,
 }
 
 /// Every scan is saved at once: its raw DNGs and sidecar in `raw_dir`, its export at
@@ -206,9 +218,21 @@ fn progress_cb<'a>(
     base: f32,
     span: f32,
 ) -> impl FnMut(Progress) -> bool + 'a {
+    labelled_progress(send, cancel, base, span, "")
+}
+
+/// Progress of one item of a job: `label` (e.g. "frame 2/5") follows its status lines.
+fn labelled_progress<'a>(
+    send: &'a dyn Fn(Event),
+    cancel: &'a AtomicBool,
+    base: f32,
+    span: f32,
+    label: &'a str,
+) -> impl FnMut(Progress) -> bool + 'a {
     move |p| {
         match p {
-            Progress::Status(s) => send(Event::Status(s.to_string())),
+            Progress::Status(s) if label.is_empty() => send(Event::Status(s.to_string())),
+            Progress::Status(s) => send(Event::Status(format!("{s} ({label})"))),
             Progress::Lines { done, total } => send(Event::Progress(
                 base + span * done as f32 / total.max(1) as f32,
             )),
@@ -259,25 +283,41 @@ fn log_hdr_ratios(send: &dyn Fn(Event), rep: &process::hdr::MergeReport, ev: &[f
     }
 }
 
-/// Scan a preview (one exposure, or the HDR bracket) and send it.
+/// Scan a preview (one exposure, or the HDR bracket) and send it. `(k, n)`: the
+/// preview is the k-th (from 0) of a job of `n`.
 fn preview(
     s: &mut Scanner,
     p: ScanParams,
     hdr_ev: f32,
+    (k, n): (usize, usize),
     send: &dyn Fn(Event),
     cancel: &AtomicBool,
 ) -> anyhow::Result<()> {
     let frame = p.frame;
+    let n = n.max(1);
+    let label = if n > 1 {
+        format!("frame {}/{n}", k + 1)
+    } else {
+        String::new()
+    };
+    let (base, span) = (k as f32 / n as f32, 1.0 / n as f32);
     if hdr_ev > 0.0 {
         let mut pass_log = hdr_pass_logger(send, hdr_ev, "HDR preview");
         let scan = workflow::hdr_bracket(s, &p, hdr_ev, 1, &mut |e, _pass, pr| {
             pass_log(e);
-            if let Progress::Status("scanning") = pr {
-                send(Event::Status(format!(
-                    "Acquiring preview... (exposure {e}/3)"
-                )));
-            }
-            progress_cb(send, cancel, (e - 1) as f32 / 3.0, 1.0 / 3.0)(pr)
+            let label = if label.is_empty() {
+                format!("exposure {e}/3")
+            } else {
+                format!("{label}, exposure {e}/3")
+            };
+            let go = labelled_progress(
+                send,
+                cancel,
+                base + span * (e - 1) as f32 / 3.0,
+                span / 3.0,
+                &label,
+            )(pr);
+            go
         })?;
         log_hdr_ratios(send, &process::hdr::measure(&scan, p.hw_negative), &scan.ev);
         send(Event::Focus(s.focus_position));
@@ -287,13 +327,48 @@ fn preview(
             bracket: Some(Box::new(scan)),
         });
     } else {
-        let raw = workflow::scan_frame(s, &p, &mut progress_cb(send, cancel, 0.0, 1.0))?;
+        let raw = workflow::scan_frame(
+            s,
+            &p,
+            &mut labelled_progress(send, cancel, base, span, &label),
+        )?;
         send(Event::Focus(s.focus_position));
         send(Event::Preview {
             frame,
             raw,
             bracket: None,
         });
+    }
+    Ok(())
+}
+
+/// Preview the frames of a job one after the other, each at preview resolution and with
+/// its own settings. Stopping keeps the previews already sent.
+pub fn preview_frames(
+    s: &mut Scanner,
+    job: &PreviewJob,
+    send: &dyn Fn(Event),
+    cancel: &AtomicBool,
+) -> anyhow::Result<()> {
+    let n = job.frames.len();
+    for (k, fp) in job.frames.iter().enumerate() {
+        if n > 1 {
+            send(Event::Log(format!(
+                "Preview of frame {} started ({}/{n}).",
+                fp.frame,
+                k + 1
+            )));
+        }
+        let p = workflow::preview_params(&fp.params, s.caps.res_x_max);
+        if let Err(e) = preview(s, p, fp.hdr_ev, (k, n), send, cancel) {
+            if cancel.load(Ordering::SeqCst) {
+                send(Event::Log(format!(
+                    "Preview stopped: {k} of {n} frame(s) previewed."
+                )));
+                return Ok(());
+            }
+            return Err(e);
+        }
     }
     Ok(())
 }
@@ -327,11 +402,8 @@ fn run(s: &mut Scanner, cmd: Cmd, send: &dyn Fn(Event), cancel: &AtomicBool) -> 
             };
             send(Event::Focus(pos));
         }
-        Cmd::Preview { params, hdr_ev } => {
-            let p = workflow::preview_params(&params, s.caps.res_x_max);
-            preview(s, p, hdr_ev, send, cancel)?;
-        }
-        Cmd::PreviewArea { params, hdr_ev } => preview(s, params, hdr_ev, send, cancel)?,
+        Cmd::Preview(job) => preview_frames(s, &job, send, cancel)?,
+        Cmd::PreviewArea { params, hdr_ev } => preview(s, params, hdr_ev, (0, 1), send, cancel)?,
         Cmd::Thumbnails { jobs } => {
             let n = jobs.len().max(1);
             let span = 1.0 / n as f32;
@@ -599,5 +671,91 @@ mod tests {
             assert!(dir.join(format!("{stem}.tif")).exists(), "{stem}: export");
         }
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A preview job of `frames`, with the settings a preview uses (focus kept: the
+    /// simulator's film is flat).
+    fn preview_job(frames: &[u32]) -> PreviewJob {
+        PreviewJob {
+            frames: frames
+                .iter()
+                .map(|&frame| FramePreview {
+                    frame,
+                    params: ScanParams {
+                        frame,
+                        auto_exposure: AutoExposure::Off,
+                        focus: Focus::Keep,
+                        lines_per_read: 16,
+                        ..Default::default()
+                    },
+                    hdr_ev: 0.0,
+                })
+                .collect(),
+        }
+    }
+
+    fn previewed(events: &[Event]) -> Vec<u32> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Preview { frame, .. } => Some(*frame),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_batch_preview_previews_each_frame_in_turn() {
+        let mut s = Scanner::open(Box::new(open_sim(SimConfig::default()))).unwrap();
+        let events = RefCell::new(vec![]);
+        let send = |e: Event| events.borrow_mut().push(e);
+        preview_frames(
+            &mut s,
+            &preview_job(&[2, 3, 4, 5, 6]),
+            &send,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let events = events.into_inner();
+        assert_eq!(previewed(&events), vec![2, 3, 4, 5, 6]);
+        // at preview resolution
+        for e in &events {
+            if let Event::Preview { raw, .. } = e {
+                assert_eq!(raw.res_x, 290);
+            }
+        }
+        // the progress window counts the frames
+        let status = |t: &str| {
+            events
+                .iter()
+                .any(|e| matches!(e, Event::Status(s) if s.contains(t)))
+        };
+        assert!(status("frame 1/5") && status("frame 5/5"));
+    }
+
+    #[test]
+    fn cancelling_a_batch_preview_keeps_the_finished_ones_and_the_scanner_ready() {
+        let mut s = Scanner::open(Box::new(open_sim(SimConfig::default()))).unwrap();
+        let cancel = AtomicBool::new(false);
+        let events = RefCell::new(vec![]);
+        // Stop pressed while the third frame is being read
+        let send = |e: Event| {
+            let mut ev = events.borrow_mut();
+            if matches!(e, Event::Progress(_)) && previewed(&ev).len() == 2 {
+                cancel.store(true, Ordering::SeqCst);
+            }
+            ev.push(e);
+        };
+        preview_frames(&mut s, &preview_job(&[1, 2, 3, 4, 5]), &send, &cancel).unwrap();
+        let ev = events.into_inner();
+        assert_eq!(previewed(&ev), vec![1, 2]);
+        assert!(!ev.iter().any(|e| matches!(e, Event::Error(_))));
+
+        // the scanner previews again at once
+        cancel.store(false, Ordering::SeqCst);
+        let events = RefCell::new(vec![]);
+        let send = |e: Event| events.borrow_mut().push(e);
+        preview_frames(&mut s, &preview_job(&[4]), &send, &cancel).unwrap();
+        assert_eq!(previewed(&events.into_inner()), vec![4]);
     }
 }
