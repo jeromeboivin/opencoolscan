@@ -137,7 +137,10 @@ Roll12/raw/scan007.xmp          the edits, saved automatically
 
 ### HDR scanning and dodge & burn
 
-* **Scanner Extras → HDR Scanning** (±1, ±1.5, ±2 or ±3 EV): each frame is scanned three
+* **Scanner Extras → HDR Scanning** (±1, ±1.5, ±2 or ±3 EV), a choice for the frame
+  shown only (for the under- or overexposed ones): frames start without it, it never goes
+  to other frames, an **HDR** badge marks the vignettes of the frames that have it, and one
+  batch scan mixes HDR and single-exposure frames. The frame is scanned three
   times: the metered exposure (with autofocus and auto exposure), then darker and brighter
   with the focus and the exposure locked. The exposures are aligned (the scanner may land a
   pixel off), their real ratios are measured from the data, and they are merged into one

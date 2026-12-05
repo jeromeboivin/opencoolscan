@@ -536,7 +536,8 @@ impl App {
                     .filter(|&r| r >= want)
                     .min()
                     .unwrap_or(caps.res_x_max);
-                self.frame_states.previewing(&[self.frame], &self.st);
+                self.frame_states
+                    .previewing(&[self.frame], self.frame, &self.st);
                 self.progress_open = true;
                 self.pending_cover = c;
                 self.send(
@@ -1417,9 +1418,8 @@ impl App {
                                 }
                             }
                             pp.text(Pos2::new(r.center().x, r.bottom() - 9.0), Align2::CENTER_CENTER, f.to_string(), FontId::proportional(11.5), if sel { pl.accent } else { pl.text_dim });
-                            if self.real_previews.contains(&f) {
-                                // this frame has a preview in the session cache
-                                pp.circle_filled(Pos2::new(r.right() - 9.0, r.bottom() - 9.0), 3.5, pl.accent);
+                            if self.frame_hdr(f) {
+                                theme::hdr_badge(&pp, ir.right_top() + Vec2::new(-3.0, 3.0));
                             }
                             resp
                         } else {
@@ -1446,6 +1446,9 @@ impl App {
                         });
                         if r.hovered() {
                             self.help_text = "Click to select a frame (Ctrl: add, Shift: range); double-click to preview it. With several selected, palette changes go to all of them (right-click: copy all the settings).".into();
+                            if self.frame_hdr(f) {
+                                self.help_text += " HDR: this frame is scanned as three exposures.";
+                            }
                         }
                     }
                 });

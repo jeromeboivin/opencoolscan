@@ -10,6 +10,11 @@
 //! With several frames selected, a change in the palette is also written to the other
 //! selected frames, that control only (auto-sync, see [`crate::sync`]); "Copy settings
 //! to selected frames" writes them every control. HDR is never written to another frame.
+//!
+//! HDR is chosen frame by frame: frames start with it off (in a preview of several
+//! frames, all but the one shown, which keeps the palette's), a frame never previewed is
+//! scanned without it, and a frame shown without settings of its own takes the palette's
+//! when it is left with HDR on, so that the choice stays with it.
 
 use std::collections::BTreeMap;
 
@@ -59,34 +64,50 @@ pub struct FrameStates {
 
 impl FrameStates {
     /// `frames` are about to be previewed: those without settings of their own take a
-    /// copy of the palette `st` (the shown frame's settings).
-    pub fn previewing(&mut self, frames: &[u32], st: &GuiSettings) {
+    /// copy of the palette `st` (the settings of `shown`, the frame shown), with HDR off
+    /// but for `shown` itself, whose HDR is the palette's.
+    pub fn previewing(&mut self, frames: &[u32], shown: u32, st: &GuiSettings) {
         for &f in frames {
-            self.frames.entry(f).or_insert_with(|| FrameState::new(st));
+            self.frames.entry(f).or_insert_with(|| {
+                if f == shown {
+                    FrameState::new(st)
+                } else {
+                    FrameState::adopting(&FrameSettings::of(st))
+                }
+            });
         }
     }
 
     /// The preview area goes from frame `from` to frame `to`: `from` keeps the palette's
-    /// settings if it has its own, and the palette shows `to`'s if it has its own (else
-    /// it stays as it is).
+    /// settings if it has its own, or takes them if HDR was turned on for it (HDR is
+    /// chosen frame by frame); the palette shows `to`'s if it has its own, else it stays
+    /// as it is but for HDR, off.
     pub fn show(&mut self, from: u32, to: u32, st: &mut GuiSettings) {
         if from == to {
             return;
         }
-        if let Some(s) = self.frames.get_mut(&from) {
-            s.settings = FrameSettings::of(st);
+        match self.frames.get_mut(&from) {
+            Some(s) => s.settings = FrameSettings::of(st),
+            None if st.hdr_ev > 0.0 => {
+                self.frames.insert(from, FrameState::new(st));
+            }
+            None => {}
         }
-        if let Some(s) = self.frames.get(&to) {
-            s.settings.store(st);
+        match self.frames.get(&to) {
+            Some(s) => s.settings.store(st),
+            None => st.hdr_ev = 0.0,
         }
     }
 
     /// The settings `frame` is previewed or scanned with, `shown` being the frame in
-    /// the preview area and `st` the palette: its own, else the palette's.
+    /// the preview area and `st` the palette: its own, else the palette's (with HDR off
+    /// for a frame other than `shown`).
     pub fn settings_for(&self, frame: u32, shown: u32, st: &GuiSettings) -> FrameSettings {
-        self.own_settings(frame, shown)
-            .cloned()
-            .unwrap_or_else(|| FrameSettings::of(st))
+        match self.own_settings(frame, shown) {
+            Some(s) => s.clone(),
+            None if frame == shown => FrameSettings::of(st),
+            None => FrameState::adopting(&FrameSettings::of(st)).settings,
+        }
     }
 
     /// `frame`'s own settings when they are not in the palette (`shown` is the frame
@@ -145,6 +166,16 @@ impl FrameStates {
         written
     }
 
+    /// `frame`'s HDR step (0 = a single exposure), `shown` being the frame in the
+    /// preview area and `st` the palette.
+    pub fn hdr(&self, frame: u32, shown: u32, st: &GuiSettings) -> f32 {
+        match self.own_settings(frame, shown) {
+            Some(s) => s.hdr_ev,
+            None if frame == shown => st.hdr_ev,
+            None => 0.0, // a frame never previewed is scanned without HDR
+        }
+    }
+
     /// The film changed (or its frames did): every frame's state goes.
     pub fn forget_film(&mut self) {
         self.frames.clear();
@@ -170,7 +201,7 @@ mod tests {
         with_curve(&mut st, 0.5);
         let mut frames = FrameStates::default();
         // frames 2 and 5 previewed while frame 2 is shown
-        frames.previewing(&[2, 5], &st);
+        frames.previewing(&[2, 5], 2, &st);
         with_curve(&mut st, 0.7); // frame 2's curve
         frames.show(2, 5, &mut st);
         assert_eq!(
@@ -191,7 +222,7 @@ mod tests {
     fn a_frame_without_settings_of_its_own_leaves_the_palette_as_it_is() {
         let mut st = GuiSettings::default();
         let mut frames = FrameStates::default();
-        frames.previewing(&[2], &st);
+        frames.previewing(&[2], 2, &st);
         with_curve(&mut st, 0.7);
         frames.show(2, 4, &mut st);
         assert_eq!(st.proc.curve.points[1].1, 0.7);
@@ -203,11 +234,11 @@ mod tests {
     fn a_batch_preview_gives_every_new_frame_the_palette_as_it_is() {
         let mut st = GuiSettings::default();
         let mut frames = FrameStates::default();
-        frames.previewing(&[1], &st); // frame 1 shown, curve 0.5 below
+        frames.previewing(&[1], 1, &st); // frame 1 shown, curve 0.5 below
         with_curve(&mut st, 0.6);
         frames.show(1, 3, &mut st); // frame 3: no settings yet, the palette stays
         with_curve(&mut st, 0.8);
-        frames.previewing(&[1, 3, 4, 6], &st);
+        frames.previewing(&[1, 3, 4, 6], 3, &st);
         assert_eq!(mid(&frames.settings_for(4, 3, &st)), 0.8);
         assert_eq!(mid(&frames.settings_for(6, 3, &st)), 0.8);
         // a frame that already had its own keeps it
@@ -224,7 +255,7 @@ mod tests {
     fn a_frame_never_previewed_is_scanned_with_the_palette_at_scan_time() {
         let mut st = GuiSettings::default();
         let mut frames = FrameStates::default();
-        frames.previewing(&[2], &st);
+        frames.previewing(&[2], 2, &st);
         frames.show(2, 1, &mut st);
         with_curve(&mut st, 0.9);
         assert_eq!(mid(&frames.settings_for(4, 1, &st)), 0.9);
@@ -239,7 +270,7 @@ mod tests {
     fn a_new_film_forgets_every_frame() {
         let mut st = GuiSettings::default();
         let mut frames = FrameStates::default();
-        frames.previewing(&[2, 3], &st);
+        frames.previewing(&[2, 3], 1, &st);
         with_curve(&mut st, 0.7);
         frames.forget_film();
         // frames 2 and 3 have no settings of their own any more: the palette's are used
@@ -253,7 +284,7 @@ mod tests {
     /// Frames 1 to 4 previewed, each with its own analog gain; frame 1 shown.
     fn four_frames(st: &mut GuiSettings) -> FrameStates {
         let mut frames = FrameStates::default();
-        frames.previewing(&[1, 2, 3, 4], st);
+        frames.previewing(&[1, 2, 3, 4], 1, st);
         let mut shown = 1;
         for f in [2, 3, 4, 1] {
             frames.show(shown, f, st);
@@ -351,5 +382,70 @@ mod tests {
         }
         // a frame outside the selection keeps its own
         assert_eq!(frames.settings_for(4, 1, &st).analog_ev[0], 0.4);
+    }
+
+    fn hdr_frames(frames: &FrameStates, shown: u32, st: &GuiSettings) -> Vec<u32> {
+        (1..=6)
+            .filter(|&f| frames.hdr(f, shown, st) > 0.0)
+            .collect()
+    }
+
+    #[test]
+    fn hdr_on_for_frame_3_only_and_only_frame_3_reports_it() {
+        let mut st = GuiSettings::default();
+        let mut frames = FrameStates::default();
+        frames.previewing(&[1, 2, 3, 4, 5], 1, &st);
+        frames.show(1, 3, &mut st);
+        st.hdr_ev = 2.0;
+        assert_eq!(hdr_frames(&frames, 3, &st), vec![3]);
+        frames.show(3, 1, &mut st);
+        assert_eq!(st.hdr_ev, 0.0, "frame 1 has no HDR");
+        assert_eq!(hdr_frames(&frames, 1, &st), vec![3]);
+        assert_eq!(frames.hdr(3, 1, &st), 2.0);
+    }
+
+    #[test]
+    fn new_previews_start_with_hdr_off_but_the_frame_shown_keeps_its_own() {
+        let mut st = GuiSettings::default();
+        let mut frames = FrameStates::default();
+        st.hdr_ev = 2.0; // turned on for frame 1, before any preview
+        frames.previewing(&[1, 2, 3], 1, &st);
+        assert_eq!(hdr_frames(&frames, 1, &st), vec![1]);
+        frames.show(1, 2, &mut st);
+        assert_eq!(st.hdr_ev, 0.0, "frame 2 starts without HDR");
+        frames.show(2, 1, &mut st);
+        assert_eq!(st.hdr_ev, 2.0, "frame 1 kept its HDR");
+        // a later batch preview of new frames, frame 1 shown with HDR on
+        frames.previewing(&[1, 4, 5], 1, &st);
+        assert_eq!(hdr_frames(&frames, 1, &st), vec![1]);
+    }
+
+    #[test]
+    fn hdr_turned_on_for_a_frame_never_previewed_stays_with_that_frame() {
+        let mut st = GuiSettings::default();
+        let mut frames = FrameStates::default();
+        with_curve(&mut st, 0.6);
+        st.hdr_ev = 1.5; // frame 1, never previewed
+        frames.show(1, 4, &mut st); // frame 4, never previewed either
+        assert_eq!(st.hdr_ev, 0.0, "frame 4 starts without HDR");
+        assert_eq!(
+            st.proc.curve.points[1].1, 0.6,
+            "the rest of the palette stays"
+        );
+        assert_eq!(hdr_frames(&frames, 4, &st), vec![1]);
+        frames.show(4, 1, &mut st);
+        assert_eq!(st.hdr_ev, 1.5);
+    }
+
+    #[test]
+    fn a_frame_never_previewed_is_scanned_with_the_palette_but_without_hdr() {
+        let mut st = GuiSettings::default();
+        let frames = FrameStates::default();
+        with_curve(&mut st, 0.6);
+        st.hdr_ev = 2.0; // the frame shown, 1
+        let four = frames.settings_for(4, 1, &st);
+        assert_eq!(four.hdr_ev, 0.0);
+        assert_eq!(mid(&four), 0.6);
+        assert_eq!(frames.settings_for(1, 1, &st).hdr_ev, 2.0);
     }
 }

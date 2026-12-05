@@ -206,6 +206,40 @@ pub fn card(p: &Painter, r: Rect, fill: Color32) {
     );
 }
 
+/// "HDR" badge of a frame scanned as a bracket of three exposures: a pill with three
+/// bars, dark to light (the bracket), and the word, its top-right corner at `corner`.
+pub fn hdr_badge(p: &Painter, corner: Pos2) {
+    let pl = pal();
+    let text = p.layout_no_wrap(
+        "HDR".to_string(),
+        egui::FontId::proportional(9.5),
+        pl.on_accent,
+    );
+    let (bar_w, gap, pad) = (2.0, 1.5, 4.0);
+    let bars_w = 3.0 * bar_w + 2.0 * gap;
+    let size = Vec2::new(
+        pad + bars_w + 3.0 + text.size().x + pad,
+        text.size().y + 3.0,
+    );
+    let r = Rect::from_min_size(Pos2::new(corner.x - size.x, corner.y), size);
+    p.rect_filled(r, size.y / 2.0, pl.accent);
+    let bar_h = size.y - 7.0;
+    for (i, alpha) in [0.4, 0.7, 1.0].into_iter().enumerate() {
+        let x = r.left() + pad + i as f32 * (bar_w + gap);
+        let bar = Rect::from_min_size(
+            Pos2::new(x, r.center().y - bar_h / 2.0),
+            Vec2::new(bar_w, bar_h),
+        );
+        p.rect_filled(bar, 0.5, pl.on_accent.gamma_multiply(alpha));
+    }
+    let tx = r.left() + pad + bars_w + 3.0;
+    p.galley(
+        Pos2::new(tx, r.center().y - text.size().y / 2.0),
+        text,
+        pl.on_accent,
+    );
+}
+
 /// Open chevron (disclosure and drop-down marks).
 pub fn chevron(p: &Painter, c: Pos2, size: f32, dir: Dir, color: Color32) {
     let s = size / 2.0;

@@ -776,6 +776,11 @@ impl App {
         self.vignettes_changed(&synced.frames, ctx);
     }
 
+    /// Whether `frame` is scanned in HDR (a bracket of three exposures).
+    pub fn frame_hdr(&self, frame: u32) -> bool {
+        self.frame_states.hdr(frame, self.frame, &self.st) > 0.0
+    }
+
     /// Whether "Copy settings to selected frames" has frames to copy to.
     pub fn can_copy_settings(&self) -> bool {
         self.selected.iter().any(|&f| f != self.frame)
@@ -1095,7 +1100,7 @@ impl App {
         }
         let frames = self.scan_frames();
         // frames previewed for the first time take a copy of the palette
-        self.frame_states.previewing(&frames, &self.st);
+        self.frame_states.previewing(&frames, self.frame, &self.st);
         let per_frame = self.frame_settings_of(&frames);
         let job = PreviewJob {
             frames: per_frame
@@ -1136,7 +1141,8 @@ impl App {
         if !self.scanner_action() {
             return;
         }
-        self.frame_states.previewing(&[self.frame], &self.st);
+        self.frame_states
+            .previewing(&[self.frame], self.frame, &self.st);
         let mut params = self.scan_params(self.frame, Context::Preview);
         params.auto_exposure = if self.st.ae == AutoExposure::Off {
             AutoExposure::Smart

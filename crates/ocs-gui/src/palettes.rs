@@ -1231,8 +1231,10 @@ impl App {
         })
         .response
         .on_hover_text(
-            "Scan each frame three times: metered, darker and brighter (focus and exposure locked), \
+            "Scan the frame shown three times: metered, darker and brighter (focus and exposure locked), \
              then fuse them to keep detail in both the shadows and the highlights. \
+             For this frame only: the others keep their own choice (an HDR badge marks their vignette), \
+             and frames start without HDR. \
              The three raw exposures are kept, for dodge & burn later. Previews and scans take three times as long; \
              \"Compare HDR off / on\" above the preview shows the difference.",
         );
