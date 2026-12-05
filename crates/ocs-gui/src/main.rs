@@ -12,6 +12,7 @@ mod palettes;
 mod prefs;
 mod scan_window;
 mod settings;
+mod sync;
 mod theme;
 mod worker;
 

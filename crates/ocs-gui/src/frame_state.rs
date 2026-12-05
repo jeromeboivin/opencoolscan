@@ -6,10 +6,15 @@
 //! their copies; showing another frame swaps them. Frames never previewed have no
 //! settings of their own and are scanned with the palette. Kept in memory only, for
 //! the film in the holder.
+//!
+//! With several frames selected, a change in the palette is also written to the other
+//! selected frames, that control only (auto-sync, see [`crate::sync`]); "Copy settings
+//! to selected frames" writes them every control. HDR is never written to another frame.
 
 use std::collections::BTreeMap;
 
 use crate::settings::{FrameSettings, GuiSettings};
+use crate::sync::{self, Control};
 
 /// What is kept for one frame.
 #[derive(Debug, Clone, PartialEq)]
@@ -25,6 +30,25 @@ impl FrameState {
             settings: FrameSettings::of(palette),
         }
     }
+
+    /// The state a frame without settings of its own takes from another frame's
+    /// settings `fs` when they are synced or copied to it: all of them but what that
+    /// frame chose for itself alone, HDR (off).
+    fn adopting(fs: &FrameSettings) -> FrameState {
+        FrameState {
+            settings: FrameSettings {
+                hdr_ev: 0.0,
+                ..fs.clone()
+            },
+        }
+    }
+}
+
+/// What an auto-sync wrote: the controls that changed and the frames that received them.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Synced {
+    pub controls: Vec<Control>,
+    pub frames: Vec<u32>,
 }
 
 /// The state of each frame that has one, by frame number.
@@ -72,6 +96,53 @@ impl FrameStates {
             .get(&frame)
             .filter(|_| frame != shown)
             .map(|s| &s.settings)
+    }
+
+    /// Auto-sync: the palette (the shown frame `shown`) went from `before` to `after`;
+    /// each of `frames` but `shown` receives the controls that changed, and only them.
+    pub fn sync(
+        &mut self,
+        frames: &[u32],
+        shown: u32,
+        before: &FrameSettings,
+        after: &FrameSettings,
+    ) -> Synced {
+        let controls = sync::changed(before, after);
+        if controls.is_empty() {
+            return Synced::default();
+        }
+        let frames = self.write(frames, shown, &controls, after, before);
+        Synced { controls, frames }
+    }
+
+    /// "Copy settings to selected frames": each of `frames` but `shown` takes the
+    /// palette's settings `st` (the shown frame's), all its controls (not its HDR).
+    /// Returns the frames that received them.
+    pub fn copy_settings(&mut self, frames: &[u32], shown: u32, st: &GuiSettings) -> Vec<u32> {
+        let from = FrameSettings::of(st);
+        self.write(frames, shown, Control::ALL, &from, &from)
+    }
+
+    /// Write `controls` from `from` to each of `frames` but `shown`; a frame without
+    /// settings of its own first takes `base`'s. Returns the frames written.
+    fn write(
+        &mut self,
+        frames: &[u32],
+        shown: u32,
+        controls: &[Control],
+        from: &FrameSettings,
+        base: &FrameSettings,
+    ) -> Vec<u32> {
+        let mut written = vec![];
+        for &f in frames.iter().filter(|&&f| f != shown) {
+            let s = self
+                .frames
+                .entry(f)
+                .or_insert_with(|| FrameState::adopting(base));
+            sync::apply(controls, from, &mut s.settings);
+            written.push(f);
+        }
+        written
     }
 
     /// The film changed (or its frames did): every frame's state goes.
@@ -177,5 +248,108 @@ mod tests {
         with_curve(&mut st, 0.4);
         frames.show(1, 2, &mut st);
         assert_eq!(st.proc.curve.points[1].1, 0.4);
+    }
+
+    /// Frames 1 to 4 previewed, each with its own analog gain; frame 1 shown.
+    fn four_frames(st: &mut GuiSettings) -> FrameStates {
+        let mut frames = FrameStates::default();
+        frames.previewing(&[1, 2, 3, 4], st);
+        let mut shown = 1;
+        for f in [2, 3, 4, 1] {
+            frames.show(shown, f, st);
+            shown = f;
+            st.analog_ev[0] = f as f32 / 10.0;
+        }
+        frames
+    }
+
+    #[test]
+    fn raising_the_master_curve_of_a_selection_gives_it_to_every_selected_frame() {
+        let mut st = GuiSettings::default();
+        with_curve(&mut st, 0.5);
+        let mut frames = four_frames(&mut st);
+        let before = FrameSettings::of(&st);
+        with_curve(&mut st, 0.7);
+        let synced = frames.sync(&[1, 2, 3, 4], 1, &before, &FrameSettings::of(&st));
+        assert_eq!(synced.frames, vec![2, 3, 4]);
+        assert_eq!(synced.controls, vec![Control::MasterCurve]);
+        for f in 2..=4 {
+            let fs = frames.settings_for(f, 1, &st);
+            assert_eq!(mid(&fs), 0.7, "frame {f}");
+            assert_eq!(fs.analog_ev[0], f as f32 / 10.0, "frame {f} keeps its gain");
+        }
+    }
+
+    #[test]
+    fn an_unpreviewed_selected_frame_takes_the_shown_frame_plus_the_change() {
+        let mut st = GuiSettings::default();
+        with_curve(&mut st, 0.5);
+        let mut frames = four_frames(&mut st); // frame 1 shown, gain 0.1
+        st.hdr_ev = 2.0; // HDR on the shown frame: it does not spread
+        st.proc.channel_curves[0].points = vec![(0.0, 0.1), (1.0, 0.9)];
+        let before = FrameSettings::of(&st);
+        with_curve(&mut st, 0.7);
+        let synced = frames.sync(&[1, 4, 6], 1, &before, &FrameSettings::of(&st));
+        assert_eq!(synced.frames, vec![4, 6]);
+        let six = frames
+            .own_settings(6, 1)
+            .expect("frame 6 has its own now")
+            .clone();
+        assert_eq!(mid(&six), 0.7);
+        assert_eq!(six.analog_ev[0], 0.1);
+        assert_eq!(six.edit.proc.channel_curves[0], st.proc.channel_curves[0]);
+        assert_eq!(six.hdr_ev, 0.0);
+        // and keeps them: later edits of frame 1 alone do not reach it
+        with_curve(&mut st, 0.2);
+        assert_eq!(mid(&frames.settings_for(6, 1, &st)), 0.7);
+    }
+
+    #[test]
+    fn toggling_hdr_with_a_selection_changes_the_shown_frame_only() {
+        let mut st = GuiSettings::default();
+        let mut frames = four_frames(&mut st);
+        let before = FrameSettings::of(&st);
+        st.hdr_ev = 2.0;
+        let synced = frames.sync(&[1, 2, 3, 4, 6], 1, &before, &FrameSettings::of(&st));
+        assert!(synced.frames.is_empty());
+        for f in 2..=4 {
+            assert_eq!(frames.settings_for(f, 1, &st).hdr_ev, 0.0, "frame {f}");
+        }
+        assert!(
+            frames.own_settings(6, 1).is_none(),
+            "frame 6 still has none"
+        );
+    }
+
+    #[test]
+    fn copy_settings_makes_the_selected_frames_match_the_shown_one_but_hdr() {
+        let mut st = GuiSettings::default();
+        let mut frames = four_frames(&mut st); // each its own gain, frame 1 shown
+        frames.show(1, 3, &mut st);
+        st.hdr_ev = 1.0; // frame 3 is scanned in HDR
+        st.crop.resolution = 600.0;
+        frames.show(3, 1, &mut st);
+        with_curve(&mut st, 0.8);
+        st.proc.color_balance = [0.1, 0.0, -0.1];
+        st.crop.aspect = crate::settings::Aspect::R3x2;
+        st.hdr_ev = 2.0;
+
+        let copied = frames.copy_settings(&[1, 2, 3, 6], 1, &st);
+        assert_eq!(copied, vec![2, 3, 6]);
+        let shown = FrameSettings::of(&st);
+        for (f, hdr) in [(2, 0.0), (3, 1.0), (6, 0.0)] {
+            let fs = frames.settings_for(f, 1, &st);
+            assert_eq!(fs.hdr_ev, hdr, "frame {f} keeps its HDR");
+            assert_eq!(
+                FrameSettings {
+                    hdr_ev: shown.hdr_ev,
+                    ..fs
+                },
+                shown,
+                "frame {f}"
+            );
+        }
+        // a frame outside the selection keeps its own
+        assert_eq!(frames.settings_for(4, 1, &st).analog_ev[0], 0.4);
     }
 }

@@ -742,6 +742,72 @@ impl App {
         self.proc_dirty = true;
     }
 
+    /// Whether palette edits go to the other selected frames too (auto-sync): several
+    /// frames selected, the one shown among them.
+    fn syncs_selection(&self) -> bool {
+        self.selected.len() > 1 && self.selected.contains(&self.frame)
+    }
+
+    /// Before the pass that may edit the palette: the frame shown and its settings, when
+    /// the changes are to be synced to the selection.
+    fn sync_base(&self) -> Option<(u32, FrameSettings)> {
+        (self.target == Target::Scan && self.syncs_selection())
+            .then(|| (self.frame, FrameSettings::of(&self.st)))
+    }
+
+    /// Auto-sync, after that pass: the controls the palette changed for the frame shown
+    /// (still shown, still edited) are written to the other selected frames. Not when
+    /// another frame was shown or an image window took the palette meanwhile.
+    fn auto_sync(&mut self, base: Option<(u32, FrameSettings)>, ctx: &egui::Context) {
+        let Some((frame, before)) = base else { return };
+        if frame != self.frame || self.target != Target::Scan || !self.syncs_selection() {
+            return;
+        }
+        let frames: Vec<u32> = self.selected.iter().copied().collect();
+        let after = FrameSettings::of(&self.st);
+        let synced = self.frame_states.sync(&frames, frame, &before, &after);
+        if !synced.frames.is_empty() {
+            log::info!(
+                "auto-sync {:?} to frames {:?}",
+                synced.controls,
+                synced.frames
+            );
+        }
+        self.vignettes_changed(&synced.frames, ctx);
+    }
+
+    /// Whether "Copy settings to selected frames" has frames to copy to.
+    pub fn can_copy_settings(&self) -> bool {
+        self.selected.iter().any(|&f| f != self.frame)
+    }
+
+    /// "Copy settings to selected frames": the other selected frames take every setting
+    /// of the frame shown but its HDR (the marquee stays each frame's own).
+    pub fn copy_settings_to_selected(&mut self, ctx: &egui::Context) {
+        self.activate(Target::Scan);
+        let frames: Vec<u32> = self.selected.iter().copied().collect();
+        let copied = self
+            .frame_states
+            .copy_settings(&frames, self.frame, &self.st);
+        log::info!(
+            "settings of frame {} copied to frames {copied:?}",
+            self.frame
+        );
+        self.vignettes_changed(&copied, ctx);
+    }
+
+    /// `frames` have new settings: their vignettes are rendered again.
+    fn vignettes_changed(&mut self, frames: &[u32], ctx: &egui::Context) {
+        for f in frames {
+            if let Some(t) = self.thumbs.get_mut(f) {
+                t.dirty = true;
+            }
+        }
+        if !frames.is_empty() {
+            ctx.request_repaint();
+        }
+    }
+
     /// Forget everything about the film in the holder (new film, holder changed).
     pub fn forget_film(&mut self) {
         self.layout = None;
@@ -1776,6 +1842,7 @@ impl App {
             "select" => {
                 self.selected = arg.split(':').filter_map(|f| f.parse().ok()).collect();
             }
+            "copysettings" => self.copy_settings_to_selected(ctx),
             "ae" => {
                 self.st.ae = match arg {
                     "scanner" => AutoExposure::On,
@@ -2078,6 +2145,20 @@ impl App {
             });
             ui.menu_button("Edit", |ui| {
                 self.edit_menu_documents(ui);
+                if ui
+                    .add_enabled(
+                        self.device.is_some() && self.can_copy_settings(),
+                        egui::Button::new("Copy Settings to Selected Frames"),
+                    )
+                    .on_hover_text(
+                        "Give the other selected frames all the settings of the frame shown, but HDR and its crop",
+                    )
+                    .clicked()
+                {
+                    self.copy_settings_to_selected(ui.ctx());
+                    ui.close_menu();
+                }
+                ui.separator();
                 if ui
                     .add(egui::Button::new("Preferences...").shortcut_text("Ctrl+K"))
                     .clicked()
@@ -3359,6 +3440,8 @@ impl eframe::App for App {
         self.pump_renders(ctx);
         self.autosave(ctx, false);
         self.autosave_documents(ctx, false);
+        // what the script and the windows change from here on is synced to the selection
+        let sync_base = self.sync_base();
         if !self.script.is_empty() {
             self.run_script(ctx);
         }
@@ -3424,6 +3507,7 @@ impl eframe::App for App {
             self.progress_window(ctx, area);
         }
         self.dialogs(ctx, area);
+        self.auto_sync(sync_base, ctx);
     }
 }
 

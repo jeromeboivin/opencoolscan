@@ -1353,6 +1353,8 @@ impl App {
         let top = Rect::from_min_max(rect.min, Pos2::new(rect.max.x, rect.max.y - editor_h));
         let mut ui2 = ui.new_child(egui::UiBuilder::new().max_rect(top.shrink(5.0)));
         let mut clicked: Option<(u32, egui::Modifiers, bool)> = None;
+        let mut copy_settings = false;
+        let can_copy = self.can_copy_settings();
         // landscape proportions of a frame
         let frame_aspect = {
             let a = self
@@ -1432,13 +1434,26 @@ impl App {
                         } else if r.clicked() {
                             clicked = Some((f, ui.input(|i| i.modifiers), false));
                         }
+                        r.context_menu(|ui| {
+                            if ui
+                                .add_enabled(can_copy, egui::Button::new("Copy Settings to Selected Frames"))
+                                .on_hover_text("Give the other selected frames all the settings of the frame shown, but HDR and its crop")
+                                .clicked()
+                            {
+                                copy_settings = true;
+                                ui.close_menu();
+                            }
+                        });
                         if r.hovered() {
-                            self.help_text = "Click to select a frame (Ctrl: add, Shift: range); double-click to preview it.".into();
+                            self.help_text = "Click to select a frame (Ctrl: add, Shift: range); double-click to preview it. With several selected, palette changes go to all of them (right-click: copy all the settings).".into();
                         }
                     }
                 });
             });
         });
+        if copy_settings {
+            self.copy_settings_to_selected(ctx);
+        }
         if let Some((f, m, double)) = clicked {
             if double {
                 // Nikon Scan: show the frame's preview, scanning it if it is not in the cache
