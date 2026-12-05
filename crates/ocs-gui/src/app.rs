@@ -21,9 +21,9 @@ use ocs_core::{workflow, RawImage};
 
 use crate::curves::{CurveCmd, EditorState};
 use crate::docview::{self, EditState};
-use crate::settings::{self, film_type, GuiSettings};
+use crate::settings::{self, film_type, FrameSettings, GuiSettings};
 use crate::theme::{self, Icon};
-use crate::worker::{self, Cmd, Event, SaveSpec, ScanJob};
+use crate::worker::{self, Cmd, Event, FrameJob, SaveSpec, ScanJob};
 
 /// Normalised crop rectangle in *scanner* (unrotated) coordinates, 0..1 of the frame.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -347,8 +347,6 @@ pub struct App {
     pub scan_backup: Option<EditState>,
     render_tx: Sender<docview::Job>,
     render_rx: Receiver<docview::Done>,
-    /// Edit state and settings of the scan in progress (given to its image windows).
-    pending_scan: Option<(EditState, ProcessSettings)>,
     /// Documents of the open image windows, by sidecar (several windows can show
     /// versions of the same document).
     pub documents: BTreeMap<PathBuf, Document>,
@@ -461,7 +459,6 @@ impl App {
             scan_backup: None,
             render_tx,
             render_rx,
-            pending_scan: None,
             documents: BTreeMap::new(),
             doc_crop_drag: None,
             strip: None,
@@ -533,10 +530,6 @@ impl App {
 
     pub fn film(&self) -> process::FilmType {
         film_type(self.st.film_kind, self.st.grayscale)
-    }
-
-    pub fn ice_on(&self) -> bool {
-        self.st.enables.ice
     }
 
     /// The Digital ICE mode chosen in the palette (kept while ICE is switched off).
@@ -727,7 +720,12 @@ impl App {
     /// Scanner resolution from the Crop palette (output resolution × scale), snapped to
     /// what the scanner supports.
     pub fn scan_dpi(&self) -> u32 {
-        let want = (self.st.crop.resolution * self.st.crop.scale / 100.0).max(1.0) as u32;
+        self.dpi_for(&self.st.crop)
+    }
+
+    /// Scanner resolution for the values of a Crop palette.
+    fn dpi_for(&self, crop: &settings::CropSettings) -> u32 {
+        let want = (crop.resolution * crop.scale / 100.0).max(1.0) as u32;
         let res = self
             .caps()
             .map(|c| c.resolutions())
@@ -809,27 +807,33 @@ impl App {
         w as u64 * h as u64 * ch * bpc
     }
 
-    fn wants_ir(&self, ctx: Context) -> bool {
-        let ice = self.ice_on() && (ctx != Context::Preview || self.st.prefs.preview.digital_ice);
+    fn wants_ir(&self, ice_on: bool, ctx: Context) -> bool {
+        let ice = ice_on && (ctx != Context::Preview || self.st.prefs.preview.digital_ice);
         // final scans keep the infrared channel in their raw DNGs (dust removal stays
         // possible later)
         ice || ctx != Context::Preview
     }
 
+    /// How `frame` is scanned with the settings shown in the scan window.
     pub fn scan_params(&self, frame: u32, ctx: Context) -> ScanParams {
+        self.frame_scan_params(frame, &FrameSettings::of(&self.st), ctx)
+    }
+
+    /// How `frame` is scanned with the frame settings `fs`.
+    pub fn frame_scan_params(&self, frame: u32, fs: &FrameSettings, ctx: Context) -> ScanParams {
         let prefs = &self.st.prefs;
         let before = match ctx {
             Context::Preview => prefs.preview.before,
             Context::Single => prefs.single.before,
             Context::Batch => prefs.batch.before,
         };
-        let ae_on = if self.st.film_kind.is_negative() {
+        let ae_on = if fs.edit.film_kind.is_negative() {
             before.ae_negative
         } else {
             before.ae_positive
         };
-        let mut exposure = self.st.exposure;
-        let ev = self.st.analog_ev;
+        let mut exposure = fs.exposure;
+        let ev = fs.analog_ev;
         exposure.multiplier = 1.0;
         exposure.gain = [0, 1, 2].map(|c| 2f64.powf((ev[0] + ev[c + 1]) as f64));
         let focus = match (before.autofocus, self.focus_point) {
@@ -845,7 +849,7 @@ impl App {
         };
         let multi = ctx != Context::Preview || prefs.preview.multi_sampling;
         let mut p = ScanParams {
-            dpi: self.scan_dpi(),
+            dpi: self.dpi_for(&fs.crop),
             area: if ctx != Context::Preview {
                 self.crop_area(frame)
             } else {
@@ -857,11 +861,11 @@ impl App {
             } else {
                 8
             },
-            infrared: self.wants_ir(ctx),
+            infrared: self.wants_ir(fs.edit.enables.ice, ctx),
             hw_negative: false,
             hw_samples: if multi { self.st.hw_samples } else { 1 },
             exposure,
-            auto_exposure: if ae_on { self.st.ae } else { AutoExposure::Off },
+            auto_exposure: if ae_on { fs.ae } else { AutoExposure::Off },
             focus,
             lines_per_read: 16,
             offset_mm: self.st.offset_mm + self.frame_offsets.get(&frame).copied().unwrap_or(0.0),
@@ -1084,14 +1088,16 @@ impl App {
         } else {
             Context::Single
         };
-        // brush strokes, crop and straightening belong to an image, not to new scans
-        let edit = self.scan_edit().for_new_scan();
-        let settings = docview::effective(&edit, false);
+        // each frame with its own settings: the ones shown in the scan window, for every
+        // frame
+        let shown = FrameSettings::of(&self.st);
+        let per_frame: Vec<(u32, FrameSettings)> =
+            frames.iter().map(|&f| (f, shown.clone())).collect();
         // every scan is saved: export, raw DNGs and sidecar
         let ext = ext_of(self.st.format);
         let out = self.st.out_dir.clone();
         let raw_dir = ocs_core::library::raw_dir(&out, &self.st.prefs.raw_folder);
-        let evs = ocs_core::library::bracket_evs(Some(self.st.hdr_ev));
+        let evs_of = |fs: &FrameSettings| ocs_core::library::bracket_evs(Some(fs.hdr_ev));
         let mut stems: Vec<String> = (0..frames.len() as u32)
             .map(|k| {
                 let name = self.st.naming.name(self.st.naming.next_index + k, ext);
@@ -1103,27 +1109,38 @@ impl App {
             .collect();
         let clashing: Vec<String> = stems
             .iter()
-            .filter(|s| ocs_core::library::clashes(&out, &raw_dir, s, &evs, ext))
-            .cloned()
+            .zip(&per_frame)
+            .filter(|(s, (_, fs))| ocs_core::library::clashes(&out, &raw_dir, s, &evs_of(fs), ext))
+            .map(|(s, _)| s.clone())
             .collect();
         if !clashing.is_empty() && choice.is_none() {
             self.dlg.clash = Some(clashing);
             return;
         }
         if choice == Some(ClashChoice::KeepBoth) {
+            // names free of the files of any exposure a frame of the batch may write
+            let mut evs: Vec<f32> = per_frame.iter().flat_map(|(_, fs)| evs_of(fs)).collect();
+            evs.sort_by(f32::total_cmp);
+            evs.dedup();
             stems = ocs_core::library::free_stems(&out, &raw_dir, &stems, &evs, ext);
         }
-        self.pending_scan = Some((edit.clone(), settings.clone()));
-        let jobs: Vec<(u32, ScanParams)> = frames
+        let jobs: Vec<FrameJob> = per_frame
             .iter()
             .enumerate()
-            .map(|(i, &f)| {
-                let mut p = self.scan_params(f, ctx);
+            .map(|(i, (f, fs))| {
+                let mut params = self.frame_scan_params(*f, fs, ctx);
                 // refocus each frame only if the preferences ask for it
                 if i > 0 && !self.st.prefs.batch.before.autofocus {
-                    p.focus = Focus::Keep;
+                    params.focus = Focus::Keep;
                 }
-                (f, p)
+                FrameJob {
+                    frame: *f,
+                    params,
+                    hdr_ev: fs.hdr_ev,
+                    // brush strokes, crop and straightening belong to an image, not to
+                    // new scans
+                    develop: fs.edit.for_new_scan(),
+                }
             })
             .collect();
         let save = SaveSpec {
@@ -1153,9 +1170,6 @@ impl App {
             Cmd::Scan(Box::new(ScanJob {
                 frames: jobs,
                 passes: self.st.passes,
-                hdr_ev: self.st.hdr_ev,
-                settings,
-                develop: edit,
                 meta,
                 save,
                 stop_on_errors: !batch || self.st.prefs.batch.stop_on_errors,
@@ -1413,6 +1427,7 @@ impl App {
                     raw,
                     sidecar,
                     doc,
+                    develop,
                     warnings,
                 } => {
                     for w in warnings {
@@ -1432,10 +1447,8 @@ impl App {
                     };
                     // Like Nikon Scan: the scanned image opens in its own window; it keeps its
                     // raw scan and settings, to be re-processed from the tool palette.
-                    let (edit, settings) = self
-                        .pending_scan
-                        .clone()
-                        .unwrap_or_else(|| (self.scan_edit(), self.effective_proc(false)));
+                    let edit = *develop;
+                    let settings = docview::effective(&edit, false);
                     // a window still showing a scan this one replaced: it no longer
                     // belongs to that document (its raw went to the Trash)
                     if let Some(p) = &sidecar {

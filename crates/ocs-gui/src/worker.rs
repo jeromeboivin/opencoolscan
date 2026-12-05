@@ -6,11 +6,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
 
-use ocs_core::develop::Develop;
+use ocs_core::develop::{self, Develop};
 use ocs_core::document::{Descriptive, Document};
 use ocs_core::library;
 use ocs_core::output::Format;
-use ocs_core::process::{self, ProcessSettings, RawScan};
+use ocs_core::process::{self, RawScan};
 use ocs_core::protocol::{Capabilities, Model};
 use ocs_core::scanner::{Progress, ScanParams, Scanner};
 use ocs_core::sim::SimConfig;
@@ -51,20 +51,28 @@ pub enum Cmd {
 }
 
 pub struct ScanJob {
-    /// (frame, params) for each frame to scan.
-    pub frames: Vec<(u32, ScanParams)>,
+    /// The frames to scan, in order, each with its own settings.
+    pub frames: Vec<FrameJob>,
     pub passes: u32,
-    /// HDR: EV step of the exposure bracket (0 = a single exposure).
-    pub hdr_ev: f32,
-    pub settings: ProcessSettings,
-    /// The edit new scans start from (stored in their sidecars).
-    pub develop: Develop,
     /// Descriptive metadata of the new scans (film stock, roll).
     pub meta: Descriptive,
     /// Where to save each frame (same order as `frames`).
     pub save: SaveSpec,
     /// Stop at the first frame that fails (batch scans).
     pub stop_on_errors: bool,
+}
+
+/// One frame of a scan job, with its own settings.
+pub struct FrameJob {
+    pub frame: u32,
+    /// How the frame is scanned: its exposure (analog gain included), auto exposure mode
+    /// and focus. An exposure and focus measured earlier are used as they are with
+    /// `AutoExposure::Off` and `Focus::Manual`.
+    pub params: ScanParams,
+    /// HDR: EV step of the exposure bracket (0 = a single exposure).
+    pub hdr_ev: f32,
+    /// The edit the new scan starts from (processed with it, stored in its sidecar).
+    pub develop: Develop,
 }
 
 /// Every scan is saved at once: its raw DNGs and sidecar in `raw_dir`, its export at
@@ -115,6 +123,8 @@ pub enum Event {
         /// The document's sidecar, and the document.
         sidecar: Option<PathBuf>,
         doc: Option<Box<Document>>,
+        /// The edit the scan was processed with.
+        develop: Box<Develop>,
         warnings: Vec<String>,
     },
     /// One line for the progress window's log.
@@ -355,127 +365,239 @@ fn run(s: &mut Scanner, cmd: Cmd, send: &dyn Fn(Event), cancel: &AtomicBool) -> 
                 overview: Box::new(layout.overview),
             });
         }
-        Cmd::Scan(job) => {
-            let n = job.frames.len().max(1) as f32;
-            for (k, (frame, params)) in job.frames.iter().enumerate() {
-                let span = 1.0 / n / job.passes.max(1) as f32;
-                send(Event::Status(format!("Performing Scan... (frame {frame})")));
-                send(Event::Log(format!("Scan of frame {frame} started.")));
-                let res = (|| -> anyhow::Result<()> {
-                    let raw = if job.hdr_ev > 0.0 {
-                        // three exposures, each with its passes
-                        let steps = 3.0 * job.passes.max(1) as f32;
-                        let span = 1.0 / n / steps;
-                        let mut pass_log = hdr_pass_logger(send, job.hdr_ev, "HDR scan");
-                        workflow::hdr_bracket(
-                            s,
-                            params,
-                            job.hdr_ev,
-                            job.passes,
-                            &mut |e, pass, p| {
-                                pass_log(e);
-                                if let Progress::Status("scanning") = p {
-                                    send(Event::Status(format!(
-                                        "Performing Scan... (frame {frame}, exposure {e}/3)"
-                                    )));
-                                }
-                                let i =
-                                    (e - 1) as f32 * job.passes.max(1) as f32 + (pass - 1) as f32;
-                                progress_cb(send, cancel, (k as f32 + i / steps) / n, span)(p)
-                            },
-                        )?
-                    } else {
-                        RawScan::single(workflow::multi_pass(
-                            s,
-                            params,
-                            job.passes,
-                            &mut |pass, p| {
-                                let base =
-                                    (k as f32 + (pass - 1) as f32 / job.passes.max(1) as f32) / n;
-                                progress_cb(send, cancel, base, span)(p)
-                            },
-                        )?)
-                    };
-                    send(Event::Status(format!(
-                        "Processing Image... (frame {frame})"
-                    )));
-                    let (img, rep) = process::process_scan(&raw, &job.settings);
-                    if let Some(h) = &rep.hdr {
-                        log_hdr_ratios(send, h, &raw.ev);
-                    }
-                    let save = &job.save;
-                    let p = save
-                        .paths
-                        .get(k)
-                        .cloned()
-                        .unwrap_or_else(|| PathBuf::from(format!("scan-{frame:02}.tif")));
-                    let stem = p
-                        .file_stem()
-                        .map(|s| s.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| format!("scan-{frame:02}"));
-                    let out_dir = p.parent().map(|d| d.to_path_buf()).unwrap_or_default();
-                    if save.replace {
-                        let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("tif");
-                        match library::trash_frame(&out_dir, &save.raw_dir, &stem, &raw.ev, ext) {
-                            Ok(f) if !f.is_empty() => send(Event::Log(format!(
-                                "The earlier scan \"{stem}\" was moved to the Trash ({} files).",
-                                f.len()
-                            ))),
-                            Ok(_) => {}
-                            Err(e) => send(Event::Log(format!(
-                                "Could not move the earlier scan \"{stem}\" to the Trash: {e}"
-                            ))),
-                        }
-                    }
-                    let info = library::scan_info_of(s, params, &raw, job.passes);
-                    let (sidecar, mut doc) = library::save_scan(
-                        &save.raw_dir,
-                        &stem,
-                        &raw,
-                        &info,
-                        &job.develop,
-                        &job.meta,
-                        Some(&img),
-                    )?;
-                    library::export(
-                        &mut doc,
-                        &sidecar,
-                        "",
-                        &img,
-                        &p,
-                        save.format,
-                        save.jpeg_quality,
-                        job.settings.keep_ir,
-                    )?;
-                    doc.save(&sidecar)?;
-                    send(Event::Log(format!(
-                        "The image was saved as \"{}\", its raw scan as \"{}\".",
-                        p.display(),
-                        sidecar.display()
-                    )));
-                    send(Event::Scanned {
-                        frame: *frame,
-                        path: Some(p),
-                        image: Box::new(img),
-                        raw: Box::new(raw),
-                        sidecar: Some(sidecar),
-                        doc: Some(Box::new(doc)),
-                        warnings: rep.warnings,
-                    });
-                    Ok(())
-                })();
-                match res {
-                    Ok(()) => send(Event::Log(format!("Scan of frame {frame} completed."))),
-                    Err(e) if job.stop_on_errors || cancel.load(Ordering::SeqCst) => return Err(e),
-                    Err(e) => {
-                        send(Event::Log(format!("Scan of frame {frame} failed: {e:#}")));
-                        send(Event::Error(format!("frame {frame}: {e:#}")));
-                    }
-                }
-            }
-            send(Event::Status("Ready.".into()));
-        }
+        Cmd::Scan(job) => scan_frames(s, &job, send, cancel)?,
         Cmd::Connect { .. } | Cmd::Poll => unreachable!(),
     }
     Ok(())
+}
+
+/// Scan the frames of a job one after the other, each with its own settings, and save
+/// each one (raw DNGs, sidecar and export) as soon as it is scanned.
+pub fn scan_frames(
+    s: &mut Scanner,
+    job: &ScanJob,
+    send: &dyn Fn(Event),
+    cancel: &AtomicBool,
+) -> anyhow::Result<()> {
+    let n = job.frames.len().max(1) as f32;
+    for (k, fj) in job.frames.iter().enumerate() {
+        let (frame, params) = (fj.frame, &fj.params);
+        let span = 1.0 / n / job.passes.max(1) as f32;
+        send(Event::Status(format!("Performing Scan... (frame {frame})")));
+        send(Event::Log(format!("Scan of frame {frame} started.")));
+        let res = (|| -> anyhow::Result<()> {
+            let raw = if fj.hdr_ev > 0.0 {
+                // three exposures, each with its passes
+                let steps = 3.0 * job.passes.max(1) as f32;
+                let span = 1.0 / n / steps;
+                let mut pass_log = hdr_pass_logger(send, fj.hdr_ev, "HDR scan");
+                workflow::hdr_bracket(s, params, fj.hdr_ev, job.passes, &mut |e, pass, p| {
+                    pass_log(e);
+                    if let Progress::Status("scanning") = p {
+                        send(Event::Status(format!(
+                            "Performing Scan... (frame {frame}, exposure {e}/3)"
+                        )));
+                    }
+                    let i = (e - 1) as f32 * job.passes.max(1) as f32 + (pass - 1) as f32;
+                    progress_cb(send, cancel, (k as f32 + i / steps) / n, span)(p)
+                })?
+            } else {
+                RawScan::single(workflow::multi_pass(
+                    s,
+                    params,
+                    job.passes,
+                    &mut |pass, p| {
+                        let base = (k as f32 + (pass - 1) as f32 / job.passes.max(1) as f32) / n;
+                        progress_cb(send, cancel, base, span)(p)
+                    },
+                )?)
+            };
+            send(Event::Status(format!(
+                "Processing Image... (frame {frame})"
+            )));
+            let settings = develop::effective(&fj.develop, false);
+            let (img, rep) = process::process_scan(&raw, &settings);
+            if let Some(h) = &rep.hdr {
+                log_hdr_ratios(send, h, &raw.ev);
+            }
+            let save = &job.save;
+            let p = save
+                .paths
+                .get(k)
+                .cloned()
+                .unwrap_or_else(|| PathBuf::from(format!("scan-{frame:02}.tif")));
+            let stem = p
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| format!("scan-{frame:02}"));
+            let out_dir = p.parent().map(|d| d.to_path_buf()).unwrap_or_default();
+            if save.replace {
+                let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("tif");
+                match library::trash_frame(&out_dir, &save.raw_dir, &stem, &raw.ev, ext) {
+                    Ok(f) if !f.is_empty() => send(Event::Log(format!(
+                        "The earlier scan \"{stem}\" was moved to the Trash ({} files).",
+                        f.len()
+                    ))),
+                    Ok(_) => {}
+                    Err(e) => send(Event::Log(format!(
+                        "Could not move the earlier scan \"{stem}\" to the Trash: {e}"
+                    ))),
+                }
+            }
+            let info = library::scan_info_of(s, params, &raw, job.passes);
+            let (sidecar, mut doc) = library::save_scan(
+                &save.raw_dir,
+                &stem,
+                &raw,
+                &info,
+                &fj.develop,
+                &job.meta,
+                Some(&img),
+            )?;
+            library::export(
+                &mut doc,
+                &sidecar,
+                "",
+                &img,
+                &p,
+                save.format,
+                save.jpeg_quality,
+                settings.keep_ir,
+            )?;
+            doc.save(&sidecar)?;
+            send(Event::Log(format!(
+                "The image was saved as \"{}\", its raw scan as \"{}\".",
+                p.display(),
+                sidecar.display()
+            )));
+            send(Event::Scanned {
+                frame,
+                path: Some(p),
+                image: Box::new(img),
+                raw: Box::new(raw),
+                sidecar: Some(sidecar),
+                doc: Some(Box::new(doc)),
+                develop: Box::new(fj.develop.clone()),
+                warnings: rep.warnings,
+            });
+            Ok(())
+        })();
+        match res {
+            Ok(()) => send(Event::Log(format!("Scan of frame {frame} completed."))),
+            Err(e) if job.stop_on_errors || cancel.load(Ordering::SeqCst) => return Err(e),
+            Err(e) => {
+                send(Event::Log(format!("Scan of frame {frame} failed: {e:#}")));
+                send(Event::Error(format!("frame {frame}: {e:#}")));
+            }
+        }
+    }
+    send(Event::Status("Ready.".into()));
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    use ocs_core::document::Document;
+    use ocs_core::scanner::{AutoExposure, Focus};
+    use ocs_core::sim::{open_sim, SimConfig};
+
+    /// One frame of a batch, scanned small and fast.
+    fn frame_job(frame: u32, hdr_ev: f32, gain: f64, develop: Develop) -> FrameJob {
+        let mut params = ScanParams {
+            dpi: 290,
+            frame,
+            bits: 8,
+            auto_exposure: AutoExposure::Off,
+            focus: Focus::Keep,
+            lines_per_read: 16,
+            ..Default::default()
+        };
+        params.exposure.gain = [gain; 3];
+        FrameJob {
+            frame,
+            params,
+            hdr_ev,
+            develop,
+        }
+    }
+
+    fn develop(midpoint: f32, shadows: f32) -> Develop {
+        let mut d = Develop::default();
+        d.proc.curve.points = vec![(0.0, 0.0), (0.5, midpoint), (1.0, 1.0)];
+        d.proc.shadows_highlights.shadows.amount = shadows;
+        d
+    }
+
+    #[test]
+    fn each_frame_of_a_batch_is_scanned_and_saved_with_its_own_settings() {
+        let dir = std::env::temp_dir().join(format!("ocs-gui-batch-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let raw_dir = dir.join("raw");
+        let mut s = Scanner::open(Box::new(open_sim(SimConfig::default()))).unwrap();
+        let job = ScanJob {
+            frames: vec![
+                frame_job(1, 0.0, 1.0, develop(0.7, 0.3)),
+                frame_job(3, 1.0, 1.5, develop(0.5, 0.6)),
+                frame_job(5, 0.0, 2.0, develop(0.3, 0.0)),
+            ],
+            passes: 1,
+            meta: Descriptive::default(),
+            save: SaveSpec {
+                paths: ["a", "b", "c"]
+                    .iter()
+                    .map(|n| dir.join(format!("{n}.tif")))
+                    .collect(),
+                raw_dir: raw_dir.clone(),
+                format: Format::Tiff8,
+                jpeg_quality: 90,
+                replace: false,
+            },
+            stop_on_errors: true,
+        };
+        let events = RefCell::new(vec![]);
+        let send = |e: Event| events.borrow_mut().push(e);
+        scan_frames(&mut s, &job, &send, &AtomicBool::new(false)).unwrap();
+
+        let scanned: Vec<u32> = events
+            .borrow()
+            .iter()
+            .filter_map(|e| match e {
+                Event::Scanned { frame, .. } => Some(*frame),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(scanned, vec![1, 3, 5]);
+
+        // (stem, curve midpoint, shadows amount, exposures, analog gain)
+        let want = [
+            ("a", 0.7, 0.3, 1, 1.0),
+            ("b", 0.5, 0.6, 3, 1.5),
+            ("c", 0.3, 0.0, 1, 2.0),
+        ];
+        for (stem, mid, shadows, n, gain) in want {
+            let doc = Document::load(&library::sidecar_path(&raw_dir, stem)).unwrap();
+            let p = &doc.develop.proc;
+            assert_eq!(p.curve.points[1], (0.5, mid), "{stem}: curve");
+            assert_eq!(
+                p.shadows_highlights.shadows.amount, shadows,
+                "{stem}: shadows"
+            );
+            assert_eq!(doc.exposures.len(), n, "{stem}: exposures in the sidecar");
+            let dngs = std::fs::read_dir(&raw_dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|f| f.starts_with(stem) && f.ends_with(".dng"))
+                .count();
+            assert_eq!(dngs, n, "{stem}: raw DNGs");
+            let metered = doc.exposures.iter().find(|x| x.ev == 0.0).unwrap();
+            let info = library::scan_info(&raw_dir.join(&metered.file)).unwrap();
+            assert_eq!(info.analog_gain, [gain; 3], "{stem}: analog gain");
+            assert!(dir.join(format!("{stem}.tif")).exists(), "{stem}: export");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }

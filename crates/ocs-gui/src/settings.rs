@@ -9,7 +9,7 @@ use ocs_core::output::Format;
 use ocs_core::process::{FilmType, ProcessSettings};
 use ocs_core::scanner::{AutoExposure, Exposure};
 
-pub use ocs_core::develop::{film_type, FilmKind, ToolEnables};
+pub use ocs_core::develop::{film_type, Develop, FilmKind, ToolEnables};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[allow(clippy::enum_variant_names)] // the palette's own wording: "Keep this …"
@@ -472,6 +472,57 @@ impl GuiSettings {
     }
 }
 
+/// The settings of one frame of the strip: the part of the scan window that belongs to
+/// the frame shown, as opposed to the settings of the whole scan (resolution, passes,
+/// bit depth, output folder and naming, film stock...).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FrameSettings {
+    /// The tool palette and its on/off switches, the film type and colour model menus.
+    pub edit: Develop,
+    /// Exposure metering used when auto exposure is on.
+    pub ae: AutoExposure,
+    pub exposure: Exposure,
+    /// Analog gain in EV: master, red, green, blue.
+    pub analog_ev: [f32; 4],
+    /// HDR: EV step of the exposure bracket; 0 = a single exposure.
+    pub hdr_ev: f32,
+    /// The Crop palette (output resolution, scale, ratio).
+    pub crop: CropSettings,
+}
+
+impl FrameSettings {
+    /// The frame settings shown in the scan window.
+    pub fn of(st: &GuiSettings) -> FrameSettings {
+        FrameSettings {
+            edit: Develop {
+                proc: st.proc.clone(),
+                enables: st.enables,
+                film_kind: st.film_kind,
+                grayscale: st.grayscale,
+            },
+            ae: st.ae,
+            exposure: st.exposure,
+            analog_ev: st.analog_ev,
+            hdr_ev: st.hdr_ev,
+            crop: st.crop.clone(),
+        }
+    }
+
+    /// Show these frame settings in the scan window, leaving the scan-wide ones alone.
+    #[allow(dead_code)] // the scan window shows one set of settings for every frame so far
+    pub fn store(&self, st: &mut GuiSettings) {
+        st.proc = self.edit.proc.clone();
+        st.enables = self.edit.enables;
+        st.film_kind = self.edit.film_kind;
+        st.grayscale = self.edit.grayscale;
+        st.ae = self.ae;
+        st.exposure = self.exposure;
+        st.analog_ev = self.analog_ev;
+        st.hdr_ev = self.hdr_ev;
+        st.crop = self.crop.clone();
+    }
+}
+
 fn enabled() -> bool {
     std::env::var_os("OCS_NO_SETTINGS").is_none()
 }
@@ -613,6 +664,50 @@ mod tests {
         assert_eq!(Aspect::R3x2.ratio(0.66, (3.0, 2.0), true), Some(2.0 / 3.0));
         assert_eq!(Aspect::Original.ratio(0.66, (3.0, 2.0), true), Some(0.66));
         assert_eq!(Aspect::Custom.ratio(1.0, (10.0, 8.0), false), Some(1.25));
+    }
+
+    #[test]
+    fn frame_settings_go_back_into_the_scan_window_unchanged() {
+        // a frame set up with something other than the defaults in every per-frame field
+        let mut st = GuiSettings::default();
+        st.proc.curve.points = vec![(0.0, 0.0), (0.5, 0.7), (1.0, 1.0)];
+        st.proc.shadows_highlights.shadows.amount = 0.4;
+        st.proc.rotate = 1;
+        st.enables.curves = false;
+        st.enables.ice = true;
+        st.film_kind = FilmKind::Positive;
+        st.grayscale = true;
+        st.ae = AutoExposure::WhiteBalance;
+        st.exposure.r = 1300.0;
+        st.analog_ev = [0.5, -0.2, 0.1, 0.3];
+        st.hdr_ev = 1.5;
+        st.crop.resolution = 300.0;
+        st.crop.scale = 250.0;
+        st.crop.aspect = Aspect::R3x2;
+        let f = FrameSettings::of(&st);
+
+        // stored into a window showing another frame, with other scan-wide settings
+        let mut other = GuiSettings {
+            dpi: 966,
+            passes: 4,
+            out_dir: PathBuf::from("/elsewhere"),
+            film_stock: "HP5".into(),
+            ..Default::default()
+        };
+        other.prefs.preview_gamma = 1.8;
+        f.store(&mut other);
+        let mut expected = st.clone();
+        expected.dpi = 966;
+        expected.passes = 4;
+        expected.out_dir = PathBuf::from("/elsewhere");
+        expected.film_stock = "HP5".into();
+        expected.prefs.preview_gamma = 1.8;
+        assert_eq!(other, expected);
+
+        // and stored back where they were taken from, they change nothing
+        let mut same = st.clone();
+        f.store(&mut same);
+        assert_eq!(same, st);
     }
 
     #[test]
