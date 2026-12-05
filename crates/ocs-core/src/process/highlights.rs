@@ -75,6 +75,25 @@ pub fn recover(clipped: &mut Planes, unclipped: &Planes, amount: f32) {
     }
 }
 
+/// Shadow recovery, the mirror of [`recover`]: tones below `1 - KNEE` are expanded with
+/// a smooth toe so that what `clipped` crushes to black (and `unclipped` holds below 0)
+/// shows its detail again, the darkest of the picture just above black.
+pub fn recover_shadows(clipped: &mut Planes, unclipped: &Planes, amount: f32) {
+    if amount <= 0.0 {
+        return;
+    }
+    let mirror = |p: &mut Planes| {
+        p.c.iter_mut()
+            .take(3)
+            .for_each(|c| c.par_iter_mut().for_each(|v| *v = 1.0 - *v));
+    };
+    let mut u = unclipped.clone();
+    mirror(&mut u);
+    mirror(clipped);
+    recover(clipped, &u, amount);
+    mirror(clipped);
+}
+
 /// Highlight clarity: local contrast of cloud-sized detail in the bright tones, with
 /// their grain reduced; tones below the highlights are left alone. `res` = scan
 /// resolution in dpi (detail sizes follow it).
@@ -130,107 +149,10 @@ mod tests {
     use crate::image::RawImage;
     use crate::process::{process, FilmType, ProcessSettings};
 
-    /// Left half dark, right half bright; `f(x, y)` = transmission of the right half.
-    fn scan(f: &dyn Fn(u32, u32) -> f32, dark: f32) -> RawImage {
-        let (w, h) = (320u32, 200u32);
-        let mut img = RawImage::new(w, h, 3, 2900, 2900, 16);
-        for y in 0..h {
-            for x in 0..w {
-                let t = if x < w / 2 {
-                    dark + 0.1 * (y as f32 / h as f32)
-                } else {
-                    f(x, y)
-                };
-                for c in 0..3 {
-                    img.set(x, y, c, (t.clamp(0.0, 1.0) * 65535.0) as u16);
-                }
-            }
-        }
-        img
-    }
-
     fn noise(x: u32, y: u32) -> f32 {
         let mut v = x.wrapping_mul(73856093) ^ y.wrapping_mul(19349663);
         v = v.wrapping_mul(1664525).wrapping_add(1013904223);
         (v >> 8) as f32 / (1u32 << 24) as f32 - 0.5
-    }
-
-    /// White fraction and values of the left or right half of a rendering (rotate 0).
-    fn half(img: &RawImage, right: bool) -> (f64, Vec<f64>) {
-        let (w, h) = (img.width, img.height);
-        let xs = if right {
-            w / 2 + 4..w - 2
-        } else {
-            2..w / 2 - 4
-        };
-        let mut v = vec![];
-        for y in 2..h - 2 {
-            for x in xs.clone() {
-                v.push(img.px(x, y, 0) as f64 / 65535.0);
-            }
-        }
-        let white = v.iter().filter(|&&a| a >= 0.995).count() as f64 / v.len() as f64;
-        (white, v)
-    }
-
-    fn check_recovery(film: FilmType, bright: &dyn Fn(u32, u32) -> f32, dark: f32) {
-        let raw = scan(bright, dark);
-        let mut s = ProcessSettings {
-            film,
-            auto_levels: 0.08,
-            negative_white_clip: 0.08,
-            rotate: 0,
-            ..Default::default()
-        };
-        let (plain, _) = process(&raw, &s);
-        s.highlight_recovery = 1.0;
-        let (rec, _) = process(&raw, &s);
-        let (w0, p0) = half(&plain, true);
-        let (w1, p1) = half(&rec, true);
-        assert!(w0 > 0.05, "{film:?}: the test picture clips ({w0})");
-        assert!(w1 < w0 / 10.0, "{film:?}: white {w0} → {w1}");
-        // where it was pure white, the texture is back
-        let was_white: Vec<f64> = p0
-            .iter()
-            .zip(&p1)
-            .filter(|(a, _)| **a >= 0.995)
-            .map(|(_, b)| *b)
-            .collect();
-        let m = was_white.iter().sum::<f64>() / was_white.len() as f64;
-        let sd = (was_white.iter().map(|b| (b - m).powi(2)).sum::<f64>() / was_white.len() as f64)
-            .sqrt();
-        assert!(sd > 0.005, "{film:?}: texture where it was white {sd}");
-        // brighter stays brighter (no tone reversal)
-        let mut pairs: Vec<(f64, f64)> = p0.iter().copied().zip(p1.iter().copied()).collect();
-        pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
-        assert!(pairs
-            .windows(2)
-            .all(|w| w[0].0 >= 0.995 || w[1].1 >= w[0].1 - 1.0 / 255.0));
-        // the dark half is left alone
-        let (_, a) = half(&plain, false);
-        let (_, b) = half(&rec, false);
-        let d = a
-            .iter()
-            .zip(&b)
-            .map(|(x, y)| (x - y).abs())
-            .fold(0.0, f64::max);
-        assert!(d < 2.0 / 255.0, "{film:?}: dark half moved by {d}");
-    }
-
-    #[test]
-    fn recovery_brings_back_what_clips_and_leaves_the_rest() {
-        // slide: bright = clear film
-        check_recovery(
-            FilmType::Positive,
-            &|x, y| 0.7 + 0.25 * ((x as f32 / 9.0).sin() * (y as f32 / 7.0).cos()),
-            0.1,
-        );
-        // negative: bright in the picture = dense on the film
-        check_recovery(
-            FilmType::BwNegative,
-            &|x, y| 0.05 + 0.03 * ((x as f32 / 9.0).sin() * (y as f32 / 7.0).cos()),
-            0.6,
-        );
     }
 
     /// Band (clouds-sized) and fine (grain-sized) detail of half a rendering.
@@ -286,7 +208,7 @@ mod tests {
             ..Default::default()
         };
         let (plain, _) = process(&raw, &s);
-        s.highlight_clarity = 1.0;
+        s.shadows_highlights.highlight_clarity = 1.0;
         let (cl, _) = process(&raw, &s);
         let (f0, b0) = bands(&plain, true);
         let (f1, b1) = bands(&cl, true);

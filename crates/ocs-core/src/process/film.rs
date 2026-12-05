@@ -144,8 +144,9 @@ impl FilmRender {
         self.render_ex(src, gain, local, false)
     }
 
-    /// [`FilmRender::render`]; with `unclipped`, what lies beyond white is kept (values
-    /// above 1, display encoded), for highlight recovery.
+    /// [`FilmRender::render`]; with `unclipped`, what lies beyond white and below black is
+    /// kept (values above 1 and below 0, display encoded), for the recovery of clipped
+    /// data (Shadows/Highlights).
     pub fn render_ex(
         &self,
         src: &Planes,
@@ -189,13 +190,14 @@ impl FilmRender {
                     let t = (d - n.lo[c]) / n.range[c];
                     if e == 0.0 {
                         if unclipped {
-                            t.max(0.0)
+                            t
                         } else {
                             t.clamp(0.0, 1.0)
                         }
                     } else {
                         // to linear light (not clipped at white), expose, back
-                        enc(srgb_eotf_unclipped(t.max(0.0)) * e.exp2())
+                        let t = if unclipped { t } else { t.max(0.0) };
+                        enc(srgb_eotf_unclipped(t) * e.exp2())
                     }
                 };
                 if n.bw && nc == 3 {
@@ -221,20 +223,25 @@ impl FilmRender {
     }
 }
 
-/// [`srgb_oetf`] without the clip at 1 (values beyond white stay above 1).
+/// [`srgb_oetf`] without the clips at 0 and 1 (values beyond white stay above 1, below
+/// black below 0, mirrored).
 #[inline]
 pub fn encode_unclipped(v: f32) -> f32 {
-    if v <= 1.0 {
+    if v < 0.0 {
+        -encode_unclipped(-v)
+    } else if v <= 1.0 {
         oetf_lut().encode(v)
     } else {
         1.055 * v.powf(1.0 / 2.4) - 0.055
     }
 }
 
-/// [`srgb_eotf`] without the clip at 1 (values beyond white stay above 1).
+/// [`srgb_eotf`] without the clips at 0 and 1 (mirrored below 0).
 #[inline]
 pub fn srgb_eotf_unclipped(v: f32) -> f32 {
-    if v <= 0.04045 {
+    if v < 0.0 {
+        -srgb_eotf_unclipped(-v)
+    } else if v <= 0.04045 {
         v / 12.92
     } else {
         ((v + 0.055) / 1.055).powf(2.4)

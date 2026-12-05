@@ -1832,12 +1832,8 @@ impl App {
                 self.proc_dirty = true;
             }
             "fusion" => self.st.proc.hdr_fusion = arg.parse().unwrap_or(1.0),
-            "recovery" => {
-                self.st.proc.highlight_recovery = arg.parse().unwrap_or(0.0);
-                self.proc_dirty = true;
-            }
             "clarity" => {
-                self.st.proc.highlight_clarity = arg.parse().unwrap_or(0.0);
+                self.st.proc.shadows_highlights.highlight_clarity = arg.parse().unwrap_or(0.0);
                 self.proc_dirty = true;
             }
             "brush" => self.brush_on = arg != "0",

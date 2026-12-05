@@ -282,11 +282,12 @@ reads back to the same `f32`. Lists of numbers are space-separated.
 | `ocs:RestoreColors` | real 0..1 | `0` | `restore_colors` |
 | `ocs:Grain` | real 0..1 | `0` | `grain` |
 | `ocs:EnableShadowsHighlights` | boolean | `True` | Shadows/Highlights switch |
-| `ocs:ShadowsAmount`, `ocs:HighlightsAmount` | real 0..1 | `0` | `shadows_highlights.{shadows,highlights}.amount` (0 = off) |
+| `ocs:ShadowsAmount`, `ocs:HighlightsAmount` | real 0..1 | `0` | `shadows_highlights.{shadows,highlights}.amount` (0 = off): what the rendering crushes below black / clips beyond white brought back, then the local lift / darkening |
 | `ocs:ShadowsTone`, `ocs:HighlightsTone` | real 0..1 | `0.5` | tonal width of each |
 | `ocs:ShadowsRadius`, `ocs:HighlightsRadius` | real, pixels | `150` | neighbourhood of each, in pixels of a full-resolution (2900 dpi) scan |
 | `ocs:ShadowsHighlightsColor` | real −1..1 | `0.2` | `shadows_highlights.color`: saturation of the adjusted areas |
 | `ocs:MidtoneContrast` | real −1..1 | `0` | `shadows_highlights.midtone_contrast` |
+| `ocs:HighlightClarity` | real 0..1 | `0` | `shadows_highlights.highlight_clarity`: local contrast of the bright tones, grain calmed |
 | `ocs:EnableColorBalance` | boolean | `True` | Colour Balance switch |
 | `ocs:Brightness`, `ocs:Contrast` | real | `0` | |
 | `ocs:ColorBalance` | 3 reals −1..1 | `0 0 0` | `color_balance` |
@@ -301,8 +302,6 @@ reads back to the same `f32`. Lists of numbers are space-separated.
 | `ocs:Sharpen`, `ocs:SharpenRadius`, `ocs:SharpenThreshold` | real | `0`, `1`, `0.01` | |
 | `ocs:EnableLocal` | boolean | `True` | HDR / Dodge & Burn switch |
 | `ocs:HdrFusion` | real 0..1 | `1` | `hdr_fusion` |
-| `ocs:HighlightRecovery` | real 0..1 | `0` | `highlight_recovery`: tones beyond white brought back under it |
-| `ocs:HighlightClarity` | real 0..1 | `0` | `highlight_clarity`: local contrast of the bright tones, grain calmed |
 | `ocs:Strokes` | Seq of stroke | empty | dodge & burn (below) |
 | `ocs:Straighten` | real, degrees | `0` | new: straighten angle, clockwise |
 | `ocs:Crop` | 4 reals, or absent | absent = no crop | new: crop (below) |

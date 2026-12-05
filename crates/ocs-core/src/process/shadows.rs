@@ -47,6 +47,10 @@ pub struct ShadowsHighlights {
     pub color: f32,
     /// Contrast of the midtones -1..1.
     pub midtone_contrast: f32,
+    /// Highlights clarity 0..1: local contrast of the brightest tones (clouds in a sky),
+    /// with their grain reduced; darker tones are left as they are (see
+    /// [`super::highlights::clarity`]).
+    pub highlight_clarity: f32,
 }
 
 impl Default for ShadowsHighlights {
@@ -56,6 +60,7 @@ impl Default for ShadowsHighlights {
             highlights: ToneRange::default(),
             color: 0.2,
             midtone_contrast: 0.0,
+            highlight_clarity: 0.0,
         }
     }
 }
@@ -63,6 +68,11 @@ impl Default for ShadowsHighlights {
 impl ShadowsHighlights {
     /// True when the adjustment leaves every picture as it is.
     pub fn is_identity(&self) -> bool {
+        self.local_identity() && self.highlight_clarity <= 0.0
+    }
+
+    /// True when [`apply`] leaves every picture as it is.
+    fn local_identity(&self) -> bool {
         self.shadows.amount <= 0.0 && self.highlights.amount <= 0.0 && self.midtone_contrast == 0.0
     }
 }
@@ -79,6 +89,16 @@ fn gain(b: f32, r: &ToneRange) -> f32 {
     1.0 + LIFT * r.amount.clamp(0.0, 1.0) * (1.0 - u) * (1.0 - u)
 }
 
+/// First step of Shadows/Highlights, before the scan's rendering is adjusted: what the
+/// rendering `clipped` clips beyond white is brought back under it in proportion to the
+/// Highlights Amount, and what it crushes below black above it in proportion to the
+/// Shadows Amount, from `unclipped`, the same rendering with the values beyond white and
+/// below black kept (see [`super::highlights::recover`]).
+pub fn recover_clipped(clipped: &mut Planes, unclipped: &Planes, s: &ShadowsHighlights) {
+    super::highlights::recover(clipped, unclipped, s.highlights.amount);
+    super::highlights::recover_shadows(clipped, unclipped, s.shadows.amount);
+}
+
 /// S-curve (or its inverse) that changes the midtones' slope by `1 + mc / 2` and the
 /// ends' by `1 - mc / 2`; monotonic for `mc` in -1..1.
 fn midtone_contrast(y: f32, mc: f32) -> f32 {
@@ -91,7 +111,7 @@ fn midtone_contrast(y: f32, mc: f32) -> f32 {
 
 /// Apply Shadows/Highlights to a display-encoded picture scanned at `res` dpi.
 pub fn apply(img: &mut Planes, s: &ShadowsHighlights, res: u32) {
-    if s.is_identity() || img.is_empty() {
+    if s.local_identity() || img.is_empty() {
         return;
     }
     let (w, h) = (img.width, img.height);
@@ -466,5 +486,285 @@ mod tests {
             .sum::<f32>()
             / n as f32;
         assert!(d < 0.003, "preview differs from the scan by {d} on average");
+    }
+
+    /// Clipped data brought back: whole pipeline on synthetic scans.
+    mod clipped {
+        use crate::image::RawImage;
+        use crate::process::{process, process_scan, FilmType, ProcessSettings};
+
+        /// Left half dark, right half bright; `f(x, y)` = transmission of the right half.
+        fn scan(f: &dyn Fn(u32, u32) -> f32, dark: f32) -> RawImage {
+            let (w, h) = (320u32, 200u32);
+            let mut img = RawImage::new(w, h, 3, 2900, 2900, 16);
+            for y in 0..h {
+                for x in 0..w {
+                    let t = if x < w / 2 {
+                        dark + 0.1 * (y as f32 / h as f32)
+                    } else {
+                        f(x, y)
+                    };
+                    for c in 0..3 {
+                        img.set(x, y, c, (t.clamp(0.0, 1.0) * 65535.0) as u16);
+                    }
+                }
+            }
+            img
+        }
+
+        /// White fraction and values of the left or right half of a rendering (rotate 0).
+        fn half(img: &RawImage, right: bool) -> (f64, Vec<f64>) {
+            let (w, h) = (img.width, img.height);
+            let xs = if right {
+                w / 2 + 4..w - 2
+            } else {
+                2..w / 2 - 4
+            };
+            let mut v = vec![];
+            for y in 2..h - 2 {
+                for x in xs.clone() {
+                    v.push(img.px(x, y, 0) as f64 / 65535.0);
+                }
+            }
+            let white = v.iter().filter(|&&a| a >= 0.995).count() as f64 / v.len() as f64;
+            (white, v)
+        }
+
+        fn check_recovery(film: FilmType, bright: &dyn Fn(u32, u32) -> f32, dark: f32) {
+            let raw = scan(bright, dark);
+            let mut s = ProcessSettings {
+                film,
+                auto_levels: 0.08,
+                negative_white_clip: 0.08,
+                rotate: 0,
+                ..Default::default()
+            };
+            let (plain, _) = process(&raw, &s);
+            s.shadows_highlights.highlights.amount = 1.0;
+            let (rec, _) = process(&raw, &s);
+            let (w0, p0) = half(&plain, true);
+            let (w1, p1) = half(&rec, true);
+            assert!(w0 > 0.05, "{film:?}: the test picture clips ({w0})");
+            assert!(w1 < w0 / 10.0, "{film:?}: white {w0} → {w1}");
+            // where it was pure white, the texture is back
+            let was_white: Vec<f64> = p0
+                .iter()
+                .zip(&p1)
+                .filter(|(a, _)| **a >= 0.995)
+                .map(|(_, b)| *b)
+                .collect();
+            let m = was_white.iter().sum::<f64>() / was_white.len() as f64;
+            let sd = (was_white.iter().map(|b| (b - m).powi(2)).sum::<f64>()
+                / was_white.len() as f64)
+                .sqrt();
+            assert!(sd > 0.005, "{film:?}: texture where it was white {sd}");
+            // brighter stays brighter next to each other (texture never inverted)
+            let px = |img: &RawImage, x: u32, y: u32| img.px(x, y, 0) as f64 / 65535.0;
+            let (w, h) = (rec.width, rec.height);
+            for y in 2..h - 2 {
+                for x in w / 2 + 4..w - 3 {
+                    let (a0, a1) = (px(&plain, x, y), px(&plain, x + 1, y));
+                    let (b0, b1) = (px(&rec, x, y), px(&rec, x + 1, y));
+                    if a1.max(a0) < 0.995 && (a1 - a0).abs() > 2.0 / 255.0 {
+                        assert!(
+                            (b1 - b0) * (a1 - a0).signum() > -1.0 / 255.0,
+                            "{film:?}: order of ({x}, {y}) and its neighbour reversed"
+                        );
+                    }
+                }
+            }
+            // the dark half is left alone
+            let (_, a) = half(&plain, false);
+            let (_, b) = half(&rec, false);
+            let d = a
+                .iter()
+                .zip(&b)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0, f64::max);
+            assert!(d < 2.0 / 255.0, "{film:?}: dark half moved by {d}");
+        }
+
+        #[test]
+        fn highlights_amount_brings_back_what_clips_to_white() {
+            // slide: bright = clear film
+            check_recovery(
+                FilmType::Positive,
+                &|x, y| 0.7 + 0.25 * ((x as f32 / 9.0).sin() * (y as f32 / 7.0).cos()),
+                0.1,
+            );
+            // negative: bright in the picture = dense on the film
+            check_recovery(
+                FilmType::BwNegative,
+                &|x, y| 0.05 + 0.03 * ((x as f32 / 9.0).sin() * (y as f32 / 7.0).cos()),
+                0.6,
+            );
+        }
+
+        /// Left half: textured shadows (`f`, transmission); right half: a bright gradient.
+        fn dark_scan(f: &dyn Fn(u32, u32) -> f32, bright: f32) -> RawImage {
+            let (w, h) = (320u32, 200u32);
+            let mut img = RawImage::new(w, h, 3, 2900, 2900, 16);
+            for y in 0..h {
+                for x in 0..w {
+                    let t = if x < w / 2 {
+                        f(x, y)
+                    } else {
+                        bright + 0.1 * (y as f32 / h as f32)
+                    };
+                    for c in 0..3 {
+                        img.set(x, y, c, (t.clamp(0.0, 1.0) * 65535.0) as u16);
+                    }
+                }
+            }
+            img
+        }
+
+        fn check_shadow_recovery(film: FilmType, dark: &dyn Fn(u32, u32) -> f32, bright: f32) {
+            let raw = dark_scan(dark, bright);
+            let mut s = ProcessSettings {
+                film,
+                auto_levels: 0.08,
+                negative_clip: 0.08,
+                rotate: 0,
+                ..Default::default()
+            };
+            let (plain, _) = process(&raw, &s);
+            s.shadows_highlights.shadows.amount = 1.0;
+            let (rec, _) = process(&raw, &s);
+            let black =
+                |v: &[f64]| v.iter().filter(|&&a| a <= 0.005).count() as f64 / v.len() as f64;
+            let (_, p0) = half(&plain, false);
+            let (_, p1) = half(&rec, false);
+            let (b0, b1) = (black(&p0), black(&p1));
+            assert!(b0 > 0.05, "{film:?}: the test picture crushes ({b0})");
+            assert!(b1 < b0 / 10.0, "{film:?}: black {b0} → {b1}");
+            // where it was pure black, the texture is back
+            let was_black: Vec<f64> = p0
+                .iter()
+                .zip(&p1)
+                .filter(|(a, _)| **a <= 0.005)
+                .map(|(_, b)| *b)
+                .collect();
+            let m = was_black.iter().sum::<f64>() / was_black.len() as f64;
+            let sd = (was_black.iter().map(|b| (b - m).powi(2)).sum::<f64>()
+                / was_black.len() as f64)
+                .sqrt();
+            assert!(sd > 0.005, "{film:?}: texture where it was black {sd}");
+            // the bright half is left alone
+            let (_, a) = half(&plain, true);
+            let (_, b) = half(&rec, true);
+            let d = a
+                .iter()
+                .zip(&b)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0, f64::max);
+            assert!(d < 2.0 / 255.0, "{film:?}: bright half moved by {d}");
+        }
+
+        #[test]
+        fn shadows_amount_brings_back_what_the_black_point_crushed() {
+            // slide: dark = dense film
+            check_shadow_recovery(
+                FilmType::Positive,
+                &|x, y| 0.02 + 0.015 * ((x as f32 / 9.0).sin() * (y as f32 / 7.0).cos()),
+                0.5,
+            );
+            // negative: dark in the picture = thin film
+            check_shadow_recovery(
+                FilmType::BwNegative,
+                &|x, y| 0.5 + 0.1 * ((x as f32 / 9.0).sin() * (y as f32 / 7.0).cos()),
+                0.05,
+            );
+        }
+
+        /// Scene in transmission spanning both ends: textured shadows, a gradient, and
+        /// textured highlights beyond what one exposure holds.
+        fn wide_scene(x: u32, y: u32) -> f32 {
+            let tex = 1.0 + 0.3 * ((x as f32 / 9.0).sin() * (y as f32 / 7.0).cos());
+            let stops = -7.0 + 9.0 * x as f32 / 320.0;
+            2f32.powf(stops) * tex
+        }
+
+        fn exposure(f: f32) -> RawImage {
+            let (w, h) = (320u32, 200u32);
+            let mut img = RawImage::new(w, h, 3, 2900, 2900, 16);
+            for y in 0..h {
+                for x in 0..w {
+                    let t = (wide_scene(x, y) * f).clamp(0.0, 1.0);
+                    for c in 0..3 {
+                        img.set(x, y, c, (t * 65535.0).round() as u16);
+                    }
+                }
+            }
+            img
+        }
+
+        fn settings() -> ProcessSettings {
+            ProcessSettings {
+                film: FilmType::Positive,
+                auto_levels: 0.05,
+                rotate: 0,
+                ..Default::default()
+            }
+        }
+
+        #[test]
+        fn amounts_at_zero_render_exactly_as_without_the_tool() {
+            let raw = crate::process::RawScan::single(exposure(1.0));
+            let hdr = crate::process::RawScan::bracket(vec![
+                (-2.0, exposure(0.25)),
+                (0.0, exposure(1.0)),
+                (2.0, exposure(4.0)),
+            ]);
+            for scan in [raw, hdr] {
+                let plain = process_scan(&scan, &settings());
+                let mut s = settings();
+                let sh = &mut s.shadows_highlights;
+                sh.shadows.tone = 0.8;
+                sh.shadows.radius = 30.0;
+                sh.highlights.tone = 0.2;
+                sh.highlights.radius = 400.0;
+                sh.color = -0.7;
+                let zero = process_scan(&scan, &s);
+                assert!(plain.0.data == zero.0.data, "HDR {}", scan.is_hdr());
+            }
+        }
+
+        /// Fraction of the pixels at white and at black.
+        fn ends(img: &RawImage) -> (f64, f64) {
+            let v: Vec<f64> = img.data.iter().map(|&a| a as f64 / 65535.0).collect();
+            let n = v.len() as f64;
+            (
+                v.iter().filter(|&&a| a >= 0.995).count() as f64 / n,
+                v.iter().filter(|&&a| a <= 0.005).count() as f64 / n,
+            )
+        }
+
+        #[test]
+        fn both_ends_come_back_on_single_and_fused_hdr_scans() {
+            // the single exposure holds the whole scene (the rendering clips, not the scan)
+            let single = crate::process::RawScan::single(exposure(0.19));
+            let hdr = crate::process::RawScan::bracket(vec![
+                (-2.0, exposure(0.25)),
+                (0.0, exposure(1.0)),
+                (2.0, exposure(4.0)),
+            ]);
+            for scan in [single, hdr] {
+                let tag = if scan.is_hdr() { "HDR" } else { "single" };
+                let mut s = settings();
+                // a stronger rendering: both ends clip even after the fusion
+                s.auto_levels = 0.12;
+                let (w0, b0) = ends(&process_scan(&scan, &s).0);
+                assert!(
+                    w0 > 0.02 && b0 > 0.02,
+                    "{tag}: the picture clips ({w0}, {b0})"
+                );
+                s.shadows_highlights.shadows.amount = 1.0;
+                s.shadows_highlights.highlights.amount = 1.0;
+                let (w1, b1) = ends(&process_scan(&scan, &s).0);
+                assert!(w1 < w0 / 5.0, "{tag}: white {w0} → {w1}");
+                assert!(b1 < b0 / 5.0, "{tag}: black {b0} → {b1}");
+            }
+        }
     }
 }

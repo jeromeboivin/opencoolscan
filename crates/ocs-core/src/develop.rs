@@ -147,8 +147,6 @@ pub fn effective(e: &Develop, natural: bool) -> ProcessSettings {
         if !en.local {
             s.local.clear();
             s.hdr_fusion = 0.0;
-            s.highlight_recovery = 0.0;
-            s.highlight_clarity = 0.0;
         }
     } else {
         s.local.clear();

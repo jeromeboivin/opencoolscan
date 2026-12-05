@@ -1265,7 +1265,8 @@ impl App {
 
 impl App {
     /// OpenCoolScan's "Shadows/Highlights" palette: the two Amounts, and with "Show more
-    /// options" their tonal width and radius, the colour and the midtone contrast.
+    /// options" their tonal width and radius, the highlights' clarity, the colour and the
+    /// midtone contrast.
     fn p_shadows_highlights(&mut self, ui: &mut Ui) {
         let on = self.st.enables.shadows_highlights;
         let more = self.sh_more;
@@ -1288,6 +1289,12 @@ impl App {
             }
         }
         if more {
+            let mut c = (sh.highlight_clarity * 100.0).round();
+            if nslider(ui, "Clarity:", &mut c, 0.0..=100.0, 1.0, 0, "%", on) {
+                sh.highlight_clarity = c / 100.0;
+            }
+        }
+        if more {
             theme::label(ui, "Adjustments");
             let mut c = (sh.color * 100.0).round();
             if nslider(ui, "Color:", &mut c, -100.0..=100.0, 1.0, 0, "", on) {
@@ -1305,16 +1312,19 @@ impl App {
                 egui::RichText::new("Show more options").color(theme::pal().text_dim),
             )
             .on_hover_text(
-                "Tone: how far into the midtones each acts. Radius: the size of the \
-                 neighbourhood that decides what is a shadow or a highlight, in pixels of a \
-                 full-resolution scan (the preview is scaled to match). Color: saturation of \
-                 the adjusted areas. Midtone: contrast of the midtones.",
+                "Amount first brings back what the rendering crushes to black or clips to \
+                 white, when the scan holds it, then lifts the shadows or darkens the \
+                 highlights. Tone: how far into the midtones each acts. Radius: the size of \
+                 the neighbourhood that decides what is a shadow or a highlight, in pixels of \
+                 a full-resolution scan (the preview is scaled to match). Clarity: the \
+                 highlights' cloud-sized detail, grain calmed. Color: saturation of the \
+                 adjusted areas. Midtone: contrast of the midtones.",
             );
         });
     }
 
     /// OpenCoolScan's "HDR / Dodge & Burn" palette: exposure fusion of HDR scans and the
-    /// dodge & burn brush of image windows.
+    /// dodge & burn brush of image windows (tones: see Shadows/Highlights).
     fn p_local(&mut self, ui: &mut Ui) {
         let pl = theme::pal();
         let on = self.st.enables.local;
@@ -1357,27 +1367,6 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             ui.add_space(20.0);
             ui.label(egui::RichText::new(note).small().color(pl.text_dim));
-        });
-        theme::etched(ui);
-
-        theme::label(ui, "Highlights");
-        let mut r = self.st.proc.highlight_recovery * 100.0;
-        if nslider(ui, "Recovery:", &mut r, 0.0..=100.0, 5.0, 0, "%", on) {
-            self.st.proc.highlight_recovery = r / 100.0;
-        }
-        let mut c = self.st.proc.highlight_clarity * 100.0;
-        if nslider(ui, "Clarity:", &mut c, 0.0..=100.0, 5.0, 0, "%", on) {
-            self.st.proc.highlight_clarity = c / 100.0;
-        }
-        ui.horizontal_wrapped(|ui| {
-            ui.add_space(20.0);
-            ui.label(
-                egui::RichText::new(
-                    "Recovery brings back what the rendering clips to white (a sky); Clarity shows its clouds and calms its grain. Darker tones are left as they are. Works on any scan.",
-                )
-                .small()
-                .color(pl.text_dim),
-            );
         });
         theme::etched(ui);
 

@@ -299,6 +299,7 @@ pub fn develop_el(name: &str, d: &Develop) -> Element {
     }
     t("ShadowsHighlightsColor", num(sh.color));
     t("MidtoneContrast", num(sh.midtone_contrast));
+    t("HighlightClarity", num(sh.highlight_clarity));
     t("EnableColorBalance", boolean(en.color_balance));
     t("Brightness", num(p.brightness));
     t("Contrast", num(p.contrast));
@@ -313,8 +314,6 @@ pub fn develop_el(name: &str, d: &Develop) -> Element {
     t("SharpenThreshold", num(p.sharpen_threshold));
     t("EnableLocal", boolean(en.local));
     t("HdrFusion", num(p.hdr_fusion));
-    t("HighlightRecovery", num(p.highlight_recovery));
-    t("HighlightClarity", num(p.highlight_clarity));
     t("Straighten", num(p.straighten));
     if let Some(c) = p.crop {
         t("Crop", nums(&c));
@@ -406,6 +405,7 @@ pub fn read_develop(e: &Element) -> Develop {
     }
     f.f("ShadowsHighlightsColor", &mut sh.color);
     f.f("MidtoneContrast", &mut sh.midtone_contrast);
+    f.f("HighlightClarity", &mut sh.highlight_clarity);
     f.f("Brightness", &mut p.brightness);
     f.f("Contrast", &mut p.contrast);
     if let Some(v) = f.s("ColorBalance").map(|s| parse_nums(&s)) {
@@ -419,8 +419,6 @@ pub fn read_develop(e: &Element) -> Develop {
     f.f("SharpenRadius", &mut p.sharpen_radius);
     f.f("SharpenThreshold", &mut p.sharpen_threshold);
     f.f("HdrFusion", &mut p.hdr_fusion);
-    f.f("HighlightRecovery", &mut p.highlight_recovery);
-    f.f("HighlightClarity", &mut p.highlight_clarity);
     f.f("Straighten", &mut p.straighten);
     if let Some(v) = f.s("Crop").map(|s| parse_nums(&s)) {
         if let [l, t, r, b] = v[..] {
@@ -1069,6 +1067,7 @@ mod tests {
             },
             color: -0.1,
             midtone_contrast: 0.25,
+            highlight_clarity: 0.4,
         };
         p.brightness = -0.1;
         p.contrast = 0.2;
@@ -1091,8 +1090,6 @@ mod tests {
         p.sharpen_radius = 1.5;
         p.sharpen_threshold = 0.02;
         p.hdr_fusion = 0.7;
-        p.highlight_recovery = 0.8;
-        p.highlight_clarity = 0.4;
         p.local = vec![
             Stroke {
                 ev: -0.5,
@@ -1173,7 +1170,7 @@ mod tests {
     }
 
     #[test]
-    fn an_old_sidecar_with_digital_dee_opens_without_shadows_highlights() {
+    fn an_old_sidecar_with_digital_dee_or_highlight_recovery_opens_without_them() {
         let x = format!(
             r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="{}">
             <rdf:Description rdf:about="" xmlns:ocs="{}" ocs:FormatVersion="1">
@@ -1181,6 +1178,8 @@ mod tests {
                 <ocs:EnableDee>True</ocs:EnableDee>
                 <ocs:Shadows>0.6</ocs:Shadows>
                 <ocs:Highlights>0.4</ocs:Highlights>
+                <ocs:HighlightRecovery>0.7</ocs:HighlightRecovery>
+                <ocs:HighlightClarity>0.3</ocs:HighlightClarity>
                 <ocs:Gamma>1.5</ocs:Gamma>
               </ocs:Develop>
             </rdf:Description></rdf:RDF></x:xmpmeta>"#,
@@ -1188,14 +1187,15 @@ mod tests {
             xmp::NS_OCS
         );
         let d = Document::from_xmp(&x).unwrap();
-        assert!(d.develop.proc.shadows_highlights.is_identity());
-        assert!(crate::develop::effective(&d.develop, false)
-            .shadows_highlights
-            .is_identity());
+        let sh = d.develop.proc.shadows_highlights;
+        assert_eq!((sh.shadows.amount, sh.highlights.amount), (0.0, 0.0));
+        // Highlight Clarity is now part of Shadows/Highlights, under the same name
+        assert_eq!(sh.highlight_clarity, 0.3);
         assert_eq!(d.develop.proc.gamma, 1.5);
         // and they are not written back
         let out = d.to_xmp();
         assert!(!out.contains("Dee"), "{out}");
+        assert!(!out.contains("HighlightRecovery"), "{out}");
     }
 
     #[test]

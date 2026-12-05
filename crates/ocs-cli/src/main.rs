@@ -337,7 +337,8 @@ struct ProcArgs {
     /// Grain reduction (0..1).
     #[arg(long, default_value_t = 0.0)]
     grain: f32,
-    /// Shadows/Highlights: lift of the dark areas (Amount 0..1, 0 = off).
+    /// Shadows/Highlights: lift of the dark areas, after bringing back what the black
+    /// point crushes when the scan holds it (Amount 0..1, 0 = off).
     #[arg(long, default_value_t = 0.0)]
     shadows: f32,
     /// Shadows tonal width (0..1): how far into the midtones the lift reaches.
@@ -346,7 +347,8 @@ struct ProcArgs {
     /// Shadows radius in pixels of a full-resolution (2900 dpi) scan.
     #[arg(long, default_value_t = 150.0)]
     shadows_radius: f32,
-    /// Shadows/Highlights: darkening of the bright areas (Amount 0..1, 0 = off).
+    /// Shadows/Highlights: darkening of the bright areas, after bringing back what the
+    /// rendering clips beyond white (Amount 0..1, 0 = off).
     #[arg(long, default_value_t = 0.0)]
     highlights: f32,
     /// Highlights tonal width (0..1).
@@ -384,10 +386,8 @@ struct ProcArgs {
     /// HDR scans: exposure fusion strength (0 = merged exposures rendered plainly, 1 = full).
     #[arg(long, default_value_t = 1.0)]
     hdr_fusion: f32,
-    /// Highlight recovery (0..1): bring back what the rendering clips to white.
-    #[arg(long, default_value_t = 0.0)]
-    highlight_recovery: f32,
-    /// Highlight clarity (0..1): cloud-sized local contrast in the bright tones, grain calmed.
+    /// Shadows/Highlights, Highlights clarity (0..1): cloud-sized local contrast in the
+    /// bright tones, grain calmed.
     #[arg(long, default_value_t = 0.0)]
     highlight_clarity: f32,
     /// The input was inverted by the scanner (only for `process`/`split` of hw-negative scans).
@@ -448,6 +448,7 @@ impl ProcArgs {
                 },
                 color: self.sh_color,
                 midtone_contrast: self.midtone_contrast,
+                highlight_clarity: self.highlight_clarity,
             },
             brightness: self.brightness,
             contrast: self.contrast,
@@ -458,8 +459,6 @@ impl ProcArgs {
             flip: self.flip,
             keep_ir: self.keep_ir,
             hdr_fusion: self.hdr_fusion,
-            highlight_recovery: self.highlight_recovery,
-            highlight_clarity: self.highlight_clarity,
             curve: Curve::default(),
             ..Default::default()
         }

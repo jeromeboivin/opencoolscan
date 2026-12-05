@@ -29,7 +29,7 @@ SANE `coolscan2`/`coolscan3` backends. It is documented in [docs/PROTOCOL.md](do
 | Digital ICE (IR dust removal) | ✅ own algorithm, independent of ICE: IR crosstalk correction, then inpainting |
 | — (not in Nikon Scan) | ✅ **scratch and spot removal without IR**, which also works on silver B&W film (Digital ICE does not) |
 | Digital ROC / GEM | ✅ equivalents: colour restoration, grain reduction |
-| Digital DEE | replaced by **Shadows/Highlights**, in the manner of Photoshop's tool: Amount, Tone and Radius for each end, Color and Midtone contrast; edge-aware, so no halo around a dark subject against the sky |
+| Digital DEE | replaced by **Shadows/Highlights**, in the manner of Photoshop's tool: Amount, Tone and Radius for each end, Color and Midtone contrast; edge-aware, so no halo around a dark subject against the sky; the Amounts first bring back what the rendering clips to white or crushes to black, when the raw scan holds it |
 | Multi-sample scanning | ✅ hardware multi-sampling (LS-50/5000), or several passes registered and averaged (LS-40) |
 | — (not in Nikon Scan) | ✅ **HDR scanning**: three exposures (−x, metered, +x EV), aligned, merged and fused so both the shadows and the highlights keep their detail; the three raw exposures are kept |
 | — (not in Nikon Scan) | ✅ **dodge & burn** with a brush on the scanned image, like a raw developer's adjustment brush; on an HDR scan, burning a highlight uses the darker exposure and dodging a shadow the brighter one |
@@ -150,10 +150,12 @@ Roll12/raw/scan007.xmp          the edits, saved automatically
   `[` and `]` change the size, Ctrl+Z undoes a stroke, *Show painted areas* overlays the
   strokes. Strokes are kept with the image's settings and applied at full resolution when
   saving. Dodge & burn also works on single-exposure scans, without the extra range.
-* **Highlights** (same palette): *Recovery* brings back what the rendering clips to white
-  (the densest parts of a negative, typically a sky) under a smooth shoulder, leaving the
-  tones below untouched; *Clarity* then shows cloud-sized detail in the bright tones and
-  calms their grain. Both work on any scan: HDR scanning only helps when the scanner
+* **Shadows/Highlights** palette: *Highlights Amount* first brings back what the rendering
+  clips to white (the densest parts of a negative, typically a sky) under a smooth
+  shoulder, then darkens the bright areas locally; *Shadows Amount* does the same at the
+  other end with what the black point crushes, when the scan holds it. *Clarity* (under
+  Highlights, in "Show more options") shows cloud-sized detail in the bright tones and
+  calms their grain. They work on any scan: HDR scanning only helps when the scanner
   itself clips or reaches its noise floor, which a normally exposed negative does not.
 * **Compare** in the image window's zoom bar shows a before/after split: drag the divider
   across the picture. On an HDR scan, the "before" side can be *HDR off* (the metered
