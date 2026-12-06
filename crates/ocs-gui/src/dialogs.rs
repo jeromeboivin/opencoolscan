@@ -382,7 +382,7 @@ impl App {
                 }
             ui.heading(format!("OpenCoolScan {}", env!("CARGO_PKG_VERSION")));
             ui.label("Open-source film scanning for Nikon Coolscan scanners, with a user interface modelled on Nikon Scan 4.");
-            ui.label("Not affiliated with or endorsed by Nikon. Digital ICE, ROC, GEM and DEE are trademarks of their owners; the functions with those names here are independent implementations.");
+            ui.label("Not affiliated with or endorsed by Nikon. Digital ICE, ROC and GEM are trademarks of their owners; the functions with those names here are independent implementations.");
             ui.label(egui::RichText::new("Licensed under the GPL, version 2 or later.").small());
             ui.vertical_centered(|ui| {
                 if ui.add(egui::Button::new("OK").min_size(Vec2::new(75.0, 22.0))).clicked() {

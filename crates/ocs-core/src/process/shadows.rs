@@ -7,9 +7,6 @@ use rayon::prelude::*;
 use super::enhance::guided_self;
 use super::planes::Planes;
 
-/// Resolution the radii are given at (the LS-40's full resolution).
-const FULL_RES: f32 = 2900.0;
-
 /// Edge-preserving filter regularisation: steps of the local tone much larger than
 /// `sqrt(EDGE_EPS)` (a dark tree against the sky) are kept in the tone estimate, so the
 /// adjustment stops at them (no halo); smaller detail is averaged away.
@@ -24,7 +21,8 @@ pub struct ToneRange {
     /// Tonal width 0..1: how far into the midtones the adjustment reaches.
     pub tone: f32,
     /// Size of the neighbourhood that decides whether a pixel is in the shadows (or the
-    /// highlights), in pixels of a full-resolution scan (2900 dpi).
+    /// highlights), in pixels of the final scan (scaled for a preview of it, see
+    /// [`apply`]).
     pub radius: f32,
 }
 
@@ -109,15 +107,16 @@ fn midtone_contrast(y: f32, mc: f32) -> f32 {
     y - 0.5 * mc.clamp(-1.0, 1.0) * (tau * y.clamp(0.0, 1.0)).sin() / tau
 }
 
-/// Apply Shadows/Highlights to a display-encoded picture scanned at `res` dpi.
-pub fn apply(img: &mut Planes, s: &ShadowsHighlights, res: u32) {
+/// Apply Shadows/Highlights to a display-encoded picture; `scale`: its pixels per pixel
+/// of the final scan, the unit of the radii (1 for the final scan itself, less for a
+/// preview of it), so that the preview and the scan look the same.
+pub fn apply(img: &mut Planes, s: &ShadowsHighlights, scale: f32) {
     if s.local_identity() || img.is_empty() {
         return;
     }
     let (w, h) = (img.width, img.height);
     let l = img.luma();
     // local tone of each end, at its own radius (shared when they are the same)
-    let scale = res.max(1) as f32 / FULL_RES;
     let local = |r: &ToneRange| -> Option<Vec<f32>> {
         (r.amount > 0.0).then(|| guided_self(&l, w, h, r.radius * scale, EDGE_EPS))
     };
@@ -201,7 +200,7 @@ mod tests {
     #[test]
     fn shadows_amount_lifts_a_dark_area() {
         let mut p = gray(64, 64, |_, _| 0.1);
-        apply(&mut p, &with(1.0, 0.0), 2900);
+        apply(&mut p, &with(1.0, 0.0), 1.0);
         let m = mean(&p, 0, 0..64, 0..64);
         assert!(m > 0.2, "dark area 0.1 → {m}");
     }
@@ -209,7 +208,7 @@ mod tests {
     #[test]
     fn highlights_amount_darkens_a_bright_area() {
         let mut p = gray(64, 64, |_, _| 0.9);
-        apply(&mut p, &with(0.0, 1.0), 2900);
+        apply(&mut p, &with(0.0, 1.0), 1.0);
         let m = mean(&p, 0, 0..64, 0..64);
         assert!(m < 0.8, "bright area 0.9 → {m}");
     }
@@ -217,7 +216,7 @@ mod tests {
     /// Mean of a flat picture of level `v` after the adjustment.
     fn flat(v: f32, s: &ShadowsHighlights) -> f32 {
         let mut p = gray(32, 32, |_, _| v);
-        apply(&mut p, s, 2900);
+        apply(&mut p, s, 1.0);
         mean(&p, 0, 0..32, 0..32)
     }
 
@@ -253,7 +252,7 @@ mod tests {
             }
         }
         let before = p.clone();
-        apply(&mut p, &ShadowsHighlights::default(), 2900);
+        apply(&mut p, &ShadowsHighlights::default(), 1.0);
         assert!(p == before, "the picture changed");
     }
 
@@ -281,7 +280,7 @@ mod tests {
         };
         let mut p = gray(128, 128, tex);
         let (m0, d0) = (mean(&p, 0, 16..112, 16..112), std_dev(&p, 16..112, 16..112));
-        apply(&mut p, &with(1.0, 0.0), 2900);
+        apply(&mut p, &with(1.0, 0.0), 1.0);
         let (m1, d1) = (mean(&p, 0, 16..112, 16..112), std_dev(&p, 16..112, 16..112));
         assert!(m1 > m0 * 1.5, "lifted {m0} → {m1}");
         // the detail grows with the area's brightness: same relative contrast
@@ -311,7 +310,7 @@ mod tests {
         // shadows: the subject is lifted as much next to the sky as far from it, and the
         // sky next to the subject is not lifted
         let mut p = orig.clone();
-        apply(&mut p, &with(1.0, 0.0), 2900); // radius 150 px
+        apply(&mut p, &with(1.0, 0.0), 1.0); // radius 150 px
         let lift = |xs: std::ops::Range<usize>| {
             mean(&p, 0, xs.clone(), ys.clone()) - mean(&orig, 0, xs, ys.clone())
         };
@@ -328,7 +327,7 @@ mod tests {
         );
         // highlights: the same at the other end
         let mut p = orig.clone();
-        apply(&mut p, &with(0.0, 1.0), 2900);
+        apply(&mut p, &with(0.0, 1.0), 1.0);
         let dark = |xs: std::ops::Range<usize>| {
             mean(&orig, 0, xs.clone(), ys.clone()) - mean(&p, 0, xs, ys.clone())
         };
@@ -363,10 +362,10 @@ mod tests {
         let mut s = with(0.8, 0.0);
         s.shadows.radius = 120.0;
         let mut a = full;
-        apply(&mut a, &s, 2900);
+        apply(&mut a, &s, 1.0);
         let a = Planes::from_raw(&a.to_raw(2900, 2900).downsample(4));
         let mut b = preview;
-        apply(&mut b, &s, 725);
+        apply(&mut b, &s, 0.25);
         let n = a.len() as f32;
         let d = a.c[0]
             .iter()
@@ -387,7 +386,7 @@ mod tests {
         for (plane, v) in p.c.iter_mut().zip(rgb) {
             plane.fill(v);
         }
-        apply(&mut p, s, 2900);
+        apply(&mut p, s, 1.0);
         let px = [p.c[0][0], p.c[1][0], p.c[2][0]];
         let y = 0.2126 * px[0] + 0.7152 * px[1] + 0.0722 * px[2];
         (px[0].max(px[1]).max(px[2]) - px[0].min(px[1]).min(px[2])) / y
@@ -441,12 +440,11 @@ mod tests {
         );
     }
 
-    #[test]
-    fn the_pipeline_lifts_the_preview_and_the_scan_alike() {
-        use crate::process::{process, FilmType, ProcessSettings};
-        // a slide: dark subject with soft tone variations next to a bright sky
+    /// A slide scanned at `res` dpi: dark subject with soft tone variations next to a
+    /// bright sky.
+    fn slide(res: u32) -> crate::image::RawImage {
         let (w, h) = (800u32, 320u32);
-        let mut raw = crate::image::RawImage::new(w, h, 3, 2900, 2900, 16);
+        let mut raw = crate::image::RawImage::new(w, h, 3, res, res, 16);
         for y in 0..h {
             for x in 0..w {
                 let (fx, fy) = (x as f32, y as f32);
@@ -460,31 +458,74 @@ mod tests {
                 }
             }
         }
-        let mut s = ProcessSettings {
-            film: FilmType::Positive,
+        raw
+    }
+
+    /// Settings of the slide, with Shadows Amount at 100 %.
+    fn lifted() -> crate::process::ProcessSettings {
+        let mut s = crate::process::ProcessSettings {
+            film: crate::process::FilmType::Positive,
             auto_levels: 0.0,
             rotate: 0,
             ..Default::default()
         };
         s.shadows_highlights.shadows.amount = 1.0;
+        s
+    }
+
+    /// Mean difference of two renderings of the same size.
+    fn mean_diff(a: &crate::image::RawImage, b: &crate::image::RawImage) -> f32 {
+        let at = |img: &crate::image::RawImage, i: usize| img.data[i] as f32 / 65535.0;
+        let n = a.data.len();
+        (0..n).map(|i| (at(a, i) - at(b, i)).abs()).sum::<f32>() / n as f32
+    }
+
+    #[test]
+    fn the_pipeline_lifts_the_preview_and_the_scan_alike() {
+        use crate::process::{process, ProcessSettings};
+        let raw = slide(2900);
+        let s = lifted();
+        // the preview, at a quarter of the final scan's resolution, is told that one
+        let for_preview = ProcessSettings {
+            final_res: Some(2900),
+            ..s.clone()
+        };
         let (plain, _) = process(
             &raw.downsample(4),
             &ProcessSettings {
                 shadows_highlights: Default::default(),
-                ..s.clone()
+                ..for_preview.clone()
             },
         );
         let (scan, _) = process(&raw, &s);
         let scan = scan.downsample(4);
-        let (preview, _) = process(&raw.downsample(4), &s);
+        let (preview, _) = process(&raw.downsample(4), &for_preview);
         let at = |img: &crate::image::RawImage, i: usize| img.data[i] as f32 / 65535.0;
         let n = preview.data.len();
         let lift = (0..n).map(|i| at(&preview, i) - at(&plain, i)).sum::<f32>() / n as f32;
         assert!(lift > 0.03, "the preview is lifted ({lift})");
-        let d = (0..n)
-            .map(|i| (at(&preview, i) - at(&scan, i)).abs())
-            .sum::<f32>()
-            / n as f32;
+        let d = mean_diff(&preview, &scan);
+        assert!(d < 0.003, "preview differs from the scan by {d} on average");
+    }
+
+    #[test]
+    fn the_radius_is_in_pixels_of_the_final_scan_at_any_resolution() {
+        use crate::process::{process, ProcessSettings};
+        let s = lifted();
+        // a final scan at 1000 dpi: the radius (150 px) is 150 px of it, as of a 2900
+        // dpi scan
+        let (scan, _) = process(&slide(1000), &s);
+        let (at_full_res, _) = process(&slide(2900), &s);
+        assert_eq!(scan.data, at_full_res.data);
+        // and its preview at a quarter of that looks the same
+        let (preview, _) = process(
+            &slide(1000).downsample(4),
+            &ProcessSettings {
+                final_res: Some(1000),
+                ..s.clone()
+            },
+        );
+        let d = mean_diff(&preview, &scan.downsample(4));
         assert!(d < 0.003, "preview differs from the scan by {d} on average");
     }
 

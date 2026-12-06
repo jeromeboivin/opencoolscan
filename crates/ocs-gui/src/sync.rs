@@ -184,7 +184,7 @@ mod tests {
     }
 
     /// Every setting of a frame other than its picture's own (HDR, strokes, crop,
-    /// straightening) is a control, so that "Copy settings" copies it. Built field by
+    /// straightening) is a control (the final scan's resolution is no setting), so that "Copy settings" copies it. Built field by
     /// field without `..`: a new setting does not compile until it is listed here.
     #[test]
     fn every_other_setting_is_a_control() {
@@ -251,6 +251,7 @@ mod tests {
                     keep_ir: true,
                     hdr_fusion: 0.5,
                     local: vec![Default::default()],
+                    final_res: Some(1000),
                 },
                 enables: ToolEnables {
                     curves: false,
@@ -298,6 +299,7 @@ mod tests {
         expected.edit.proc.local = base.edit.proc.local;
         expected.edit.proc.crop = base.edit.proc.crop;
         expected.edit.proc.straighten = base.edit.proc.straighten;
+        expected.edit.proc.final_res = base.edit.proc.final_res;
         assert_eq!(f, expected);
     }
 }

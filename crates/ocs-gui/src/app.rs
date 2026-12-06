@@ -871,18 +871,30 @@ impl App {
     }
 
     /// "Copy settings to selected frames": the other selected frames take every setting
-    /// of the frame shown but its HDR (the marquee stays each frame's own).
+    /// of the frame shown but its HDR (the marquee stays each frame's own). Those whose
+    /// film type, exposure or analog gain changed lose their locked exposure and focus,
+    /// and are previewed again if they had a preview, as with an auto-sync.
     pub fn copy_settings_to_selected(&mut self, ctx: &egui::Context) {
         self.activate(Target::Scan);
         let frames: Vec<u32> = self.selected.iter().copied().collect();
         let copied = self
             .frame_states
             .copy_settings(&frames, self.frame, &self.st);
+        let written: Vec<u32> = copied.iter().map(|&(f, _)| f).collect();
         log::info!(
-            "settings of frame {} copied to frames {copied:?}",
+            "settings of frame {} copied to frames {written:?}",
             self.frame
         );
-        self.vignettes_changed(&copied, ctx);
+        self.vignettes_changed(&written, ctx);
+        let stale = repreview::stale(&copied);
+        for &f in &stale {
+            self.frame_states.unlock(f);
+        }
+        let again: Vec<u32> = stale
+            .into_iter()
+            .filter(|f| self.real_previews.contains(f))
+            .collect();
+        self.queue_re_preview(&again);
     }
 
     /// `frames` have new settings: their vignettes are rendered again.
@@ -897,17 +909,32 @@ impl App {
         }
     }
 
-    /// Forget everything about the film in the holder (new film, holder changed).
-    pub fn forget_film(&mut self) {
-        self.layout = None;
-        self.strip = None;
-        self.frame_offsets.clear();
+    /// The film changed, or where its frames are: each frame's settings and locked
+    /// exposure and focus, the re-preview queue (with a scan waiting for it), the
+    /// previews and the vignettes go.
+    pub fn film_changed(&mut self) {
         self.frame_states.forget_film();
         self.repreview.forget();
         self.previews.clear();
         self.real_previews.clear();
         self.covers.clear();
         self.thumbs.clear();
+    }
+
+    /// `frames` are about to be previewed by hand (Preview, Autoexposure, zoom): those
+    /// previewed for the first time take a copy of the palette, and they leave the
+    /// re-preview queue (they measure the settings as they are).
+    pub fn previewing(&mut self, frames: &[u32]) {
+        self.frame_states.previewing(frames, self.frame, &self.st);
+        self.repreview.previewing(frames);
+    }
+
+    /// Forget everything about the film in the holder (new film, holder changed).
+    pub fn forget_film(&mut self) {
+        self.layout = None;
+        self.strip = None;
+        self.frame_offsets.clear();
+        self.film_changed();
         self.crops.clear();
         self.selected.clear();
         self.frame = 1;
@@ -922,12 +949,14 @@ impl App {
         self.frame_preview_settings(self.frame, natural)
     }
 
-    /// Settings for the on-screen preview of `frame`: its own, or the palette's.
+    /// Settings for the on-screen preview of `frame`: its own, or the palette's. The
+    /// final scan is at the frame's scan resolution (Crop palette).
     pub fn frame_preview_settings(&self, frame: u32, natural: bool) -> ProcessSettings {
-        let mut s = match self.frame_states.own_settings(frame, self.frame) {
-            Some(fs) => docview::effective(&fs.edit, natural),
-            None => self.effective_proc(natural),
+        let (mut s, crop) = match self.frame_states.own_settings(frame, self.frame) {
+            Some(fs) => (docview::effective(&fs.edit, natural), &fs.crop),
+            None => (self.effective_proc(natural), &self.st.crop),
         };
+        s.final_res = Some(self.dpi_for(crop));
         s.keep_ir = false;
         if !self.st.prefs.preview.digital_ice {
             s.dust = DustMode::Off;
@@ -1184,10 +1213,7 @@ impl App {
             return;
         }
         let frames = self.scan_frames();
-        // frames previewed for the first time take a copy of the palette
-        self.frame_states.previewing(&frames, self.frame, &self.st);
-        // these previews measure the settings as they are: no need to queue them again
-        self.repreview.previewing(&frames);
+        self.previewing(&frames);
         let job = self.preview_job(&frames);
         self.progress_open = true;
         self.pending_cover = Crop::FULL;
@@ -1233,9 +1259,7 @@ impl App {
         if !self.scanner_action() {
             return;
         }
-        self.frame_states
-            .previewing(&[self.frame], self.frame, &self.st);
-        self.repreview.previewing(&[self.frame]);
+        self.previewing(&[self.frame]);
         let mut params = self.scan_params(self.frame, Context::Preview);
         params.auto_exposure = if self.st.ae == AutoExposure::Off {
             AutoExposure::Smart
@@ -1259,11 +1283,7 @@ impl App {
         if !self.scanner_action() {
             return;
         }
-        self.previews.clear();
-        self.frame_states.forget_film();
-        self.repreview.forget();
-        self.covers.clear();
-        self.thumbs.clear();
+        self.film_changed();
         self.preview_tex = None;
         self.preview_img = None;
         self.layout = None;
@@ -1457,11 +1477,7 @@ impl App {
     }
 
     pub fn reconnect(&mut self) {
-        self.previews.clear();
-        self.frame_states.forget_film();
-        self.repreview.forget();
-        self.covers.clear();
-        self.thumbs.clear();
+        self.film_changed();
         self.preview_tex = None;
         self.layout = None;
         let sim = self.sim_config();
@@ -2374,11 +2390,7 @@ impl App {
                     }
                     if ui.add_enabled(self.layout.is_some(), egui::Button::new("Use Holder Slot Positions")).clicked() {
                         self.layout = None;
-                        self.thumbs.clear();
-                        self.previews.clear();
-                        self.frame_states.forget_film();
-                        self.repreview.forget();
-        self.covers.clear();
+                        self.film_changed();
                         self.proc_dirty = true;
                         ui.close_menu();
                     }

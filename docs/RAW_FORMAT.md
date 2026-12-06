@@ -284,7 +284,7 @@ reads back to the same `f32`. Lists of numbers are space-separated.
 | `ocs:EnableShadowsHighlights` | boolean | `True` | Shadows/Highlights switch |
 | `ocs:ShadowsAmount`, `ocs:HighlightsAmount` | real 0..1 | `0` | `shadows_highlights.{shadows,highlights}.amount` (0 = off): what the rendering crushes below black / clips beyond white brought back, then the local lift / darkening |
 | `ocs:ShadowsTone`, `ocs:HighlightsTone` | real 0..1 | `0.5` | tonal width of each |
-| `ocs:ShadowsRadius`, `ocs:HighlightsRadius` | real, pixels | `150` | neighbourhood of each, in pixels of a full-resolution (2900 dpi) scan |
+| `ocs:ShadowsRadius`, `ocs:HighlightsRadius` | real, pixels | `150` | neighbourhood of each, in pixels of the scan the document holds (the final scan, at its own resolution) |
 | `ocs:ShadowsHighlightsColor` | real −1..1 | `0.2` | `shadows_highlights.color`: saturation of the adjusted areas |
 | `ocs:MidtoneContrast` | real −1..1 | `0` | `shadows_highlights.midtone_contrast` |
 | `ocs:HighlightClarity` | real 0..1 | `0` | `shadows_highlights.highlight_clarity`: local contrast of the bright tones, grain calmed |

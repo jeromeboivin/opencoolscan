@@ -151,7 +151,10 @@ impl App {
             ));
         }
         // shown at once at low resolution; the renderer replaces it
-        let settings = docview::effective(&edit, false);
+        let settings = process::ProcessSettings {
+            final_res: Some(raw.base().res_x), // the document is the final scan
+            ..docview::effective(&edit, false)
+        };
         let f = raw.width().max(raw.height()).div_ceil(1400).max(1);
         let (quick, _) = process::process_scan(&raw.downsample(f), &settings);
         let title = self.doc_title(&sidecar, copy, &edit);

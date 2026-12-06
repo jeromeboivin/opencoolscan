@@ -118,6 +118,11 @@ pub struct ProcessSettings {
     pub hdr_fusion: f32,
     /// Dodge & burn brush strokes (see [`local`]).
     pub local: Vec<Stroke>,
+    /// Resolution (dpi) of the final scan when the picture processed is a preview of it
+    /// at another resolution: the Shadows/Highlights radii are in pixels of the final
+    /// scan. `None`: the picture is the final scan. Not a setting: never saved.
+    #[serde(skip)]
+    pub final_res: Option<u32>,
 }
 
 impl Default for ProcessSettings {
@@ -155,6 +160,7 @@ impl Default for ProcessSettings {
             keep_ir: false,
             hdr_fusion: 1.0,
             local: vec![],
+            final_res: None,
         }
     }
 }
@@ -452,7 +458,8 @@ pub fn finish_cancellable(
     enhance::restore_colors(&mut p, s.restore_colors);
     let grain_sigma = (res_x as f32 / 2900.0 * 2.0).max(1.0);
     enhance::reduce_grain(&mut p, s.grain, grain_sigma);
-    shadows::apply(&mut p, &s.shadows_highlights, res_x);
+    let sh_scale = s.final_res.map_or(1.0, |f| res_x as f32 / f.max(1) as f32);
+    shadows::apply(&mut p, &s.shadows_highlights, sh_scale);
     enhance::tone(&mut p, s.brightness, s.contrast, s.gamma, &s.curve);
     enhance::channel_curves(&mut p, &s.channel_curves);
     enhance::color_balance(&mut p, s.color_balance);

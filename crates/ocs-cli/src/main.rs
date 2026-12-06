@@ -344,7 +344,7 @@ struct ProcArgs {
     /// Shadows tonal width (0..1): how far into the midtones the lift reaches.
     #[arg(long, default_value_t = 0.5)]
     shadows_tone: f32,
-    /// Shadows radius in pixels of a full-resolution (2900 dpi) scan.
+    /// Shadows radius in pixels of the picture processed (the final scan).
     #[arg(long, default_value_t = 150.0)]
     shadows_radius: f32,
     /// Shadows/Highlights: darkening of the bright areas, after bringing back what the
@@ -354,7 +354,7 @@ struct ProcArgs {
     /// Highlights tonal width (0..1).
     #[arg(long, default_value_t = 0.5)]
     highlights_tone: f32,
-    /// Highlights radius in pixels of a full-resolution (2900 dpi) scan.
+    /// Highlights radius in pixels of the picture processed (the final scan).
     #[arg(long, default_value_t = 150.0)]
     highlights_radius: f32,
     /// Shadows/Highlights colour: saturation of the adjusted areas (-1..1).

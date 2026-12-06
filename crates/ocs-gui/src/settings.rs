@@ -387,6 +387,8 @@ pub struct GuiSettings {
     pub analog_ev: [f32; 4],
     pub passes: u32,
     /// HDR scanning: EV step of the exposure bracket (-step, metered, +step); 0 = off.
+    /// The shown frame's own choice: never saved, so the app starts with it off.
+    #[serde(skip)]
     pub hdr_ev: f32,
     pub hw_samples: u8,
     pub offset_mm: f64,
@@ -460,15 +462,18 @@ impl GuiSettings {
         }
     }
 
-    /// Replace the scan-window settings, keeping preferences and layout.
+    /// Replace the scan-window settings, keeping preferences, layout and the HDR of the
+    /// frame shown (chosen frame by frame, never loaded).
     pub fn apply_scan_settings(&mut self, s: &GuiSettings) {
         let prefs = self.prefs.clone();
         let expanded = self.expanded.clone();
         let user = self.user_settings.take();
+        let hdr_ev = self.hdr_ev;
         *self = s.clone();
         self.prefs = prefs;
         self.expanded = expanded;
         self.user_settings = user;
+        self.hdr_ev = hdr_ev;
     }
 }
 
@@ -707,6 +712,36 @@ mod tests {
         let mut same = st.clone();
         f.store(&mut same);
         assert_eq!(same, st);
+    }
+
+    #[test]
+    fn hdr_is_never_restored_from_saved_settings() {
+        // left on when the app quit, or when the settings were saved: it starts off
+        let mut s = GuiSettings::default();
+        s.hdr_ev = 2.0;
+        s.user_settings = Some(Box::new(s.scan_settings()));
+        let back: GuiSettings = serde_json::from_str(&to_json(&s)).unwrap();
+        assert_eq!(back.hdr_ev, 0.0);
+        assert_eq!(back.user_settings.unwrap().hdr_ev, 0.0);
+        let old: GuiSettings = serde_json::from_str(r#"{"hdr_ev": 1.5}"#).unwrap();
+        assert_eq!(old.hdr_ev, 0.0, "older files that kept it");
+
+        // loading or resetting settings leaves the shown frame's HDR as it is
+        let mut st = GuiSettings {
+            hdr_ev: 1.0,
+            ..Default::default()
+        };
+        let loaded = GuiSettings {
+            hdr_ev: 2.0,
+            dpi: 966,
+            ..Default::default()
+        };
+        st.apply_scan_settings(&loaded);
+        assert_eq!(st.dpi, 966);
+        assert_eq!(st.hdr_ev, 1.0);
+        st.hdr_ev = 0.0;
+        st.apply_scan_settings(&loaded);
+        assert_eq!(st.hdr_ev, 0.0);
     }
 
     #[test]

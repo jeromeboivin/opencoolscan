@@ -141,20 +141,31 @@ impl FrameStates {
         if controls.is_empty() {
             return Synced::default();
         }
-        let frames = self.write(frames, shown, &controls, after, before);
+        let frames = self
+            .write(frames, shown, &controls, after, before)
+            .into_iter()
+            .map(|(f, _)| f)
+            .collect();
         Synced { controls, frames }
     }
 
     /// "Copy settings to selected frames": each of `frames` but `shown` takes the
     /// palette's settings `st` (the shown frame's), all its controls (not its HDR).
-    /// Returns the frames that received them.
-    pub fn copy_settings(&mut self, frames: &[u32], shown: u32, st: &GuiSettings) -> Vec<u32> {
+    /// Returns the frames that received them, each with the controls that changed for
+    /// it (none for a frame that had no settings of its own: it already used these).
+    pub fn copy_settings(
+        &mut self,
+        frames: &[u32],
+        shown: u32,
+        st: &GuiSettings,
+    ) -> Vec<(u32, Vec<Control>)> {
         let from = FrameSettings::of(st);
         self.write(frames, shown, Control::ALL, &from, &from)
     }
 
     /// Write `controls` from `from` to each of `frames` but `shown`; a frame without
-    /// settings of its own first takes `base`'s. Returns the frames written.
+    /// settings of its own first takes `base`'s. Returns the frames written, each with
+    /// the controls that changed for it.
     fn write(
         &mut self,
         frames: &[u32],
@@ -162,15 +173,16 @@ impl FrameStates {
         controls: &[Control],
         from: &FrameSettings,
         base: &FrameSettings,
-    ) -> Vec<u32> {
+    ) -> Vec<(u32, Vec<Control>)> {
         let mut written = vec![];
         for &f in frames.iter().filter(|&&f| f != shown) {
             let s = self
                 .frames
                 .entry(f)
                 .or_insert_with(|| FrameState::adopting(base));
+            let before = s.settings.clone();
             sync::apply(controls, from, &mut s.settings);
-            written.push(f);
+            written.push((f, sync::changed(&before, &s.settings)));
         }
         written
     }
@@ -397,6 +409,7 @@ mod tests {
         st.hdr_ev = 2.0;
 
         let copied = frames.copy_settings(&[1, 2, 3, 6], 1, &st);
+        let copied: Vec<u32> = copied.into_iter().map(|(f, _)| f).collect();
         assert_eq!(copied, vec![2, 3, 6]);
         let shown = FrameSettings::of(&st);
         for (f, hdr) in [(2, 0.0), (3, 1.0), (6, 0.0)] {
@@ -413,6 +426,26 @@ mod tests {
         }
         // a frame outside the selection keeps its own
         assert_eq!(frames.settings_for(4, 1, &st).analog_ev[0], 0.4);
+    }
+
+    #[test]
+    fn copy_settings_tells_what_changed_for_each_frame() {
+        let mut st = GuiSettings::default();
+        let mut frames = four_frames(&mut st); // gains 0.1 to 0.4, frame 1 shown
+        frames.show(1, 3, &mut st);
+        st.analog_ev[0] = 0.1; // frame 3 has frame 1's gain
+        frames.show(3, 1, &mut st);
+        with_curve(&mut st, 0.8);
+
+        let copied = frames.copy_settings(&[1, 2, 3, 6], 1, &st);
+        assert_eq!(
+            copied,
+            vec![
+                (2, vec![Control::MasterCurve, Control::AnalogMaster]),
+                (3, vec![Control::MasterCurve]),
+                (6, vec![]), // never previewed: it already used the shown frame's
+            ]
+        );
     }
 
     fn hdr_frames(frames: &FrameStates, shown: u32, st: &GuiSettings) -> Vec<u32> {

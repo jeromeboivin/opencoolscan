@@ -126,7 +126,12 @@ pub fn spawn(rx: Receiver<Job>, tx: Sender<Done>, repaint: impl Fn() + Send + 's
                     .div_ceil(PROXY_SIDE)
                     .max(1);
                 if f > 1 {
-                    let (img, _) = process::finish(cache.get(&job, false, f), &job.settings);
+                    // the proxy of the document, which is the final scan
+                    let proxy = ProcessSettings {
+                        final_res: Some(job.raw.base().res_x),
+                        ..job.settings.clone()
+                    };
+                    let (img, _) = process::finish(cache.get(&job, false, f), &proxy);
                     let _ = tx.send(Done {
                         doc,
                         before,

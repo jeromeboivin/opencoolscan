@@ -1135,11 +1135,7 @@ impl App {
                 }
                 if ui.add_enabled(self.layout.is_some(), egui::Button::new("Use Holder Slots")).clicked() {
                     self.layout = None;
-                    self.thumbs.clear();
-                    self.previews.clear();
-                    self.frame_states.forget_film();
-                    self.repreview.forget();
-        self.covers.clear();
+                    self.film_changed();
                     self.proc_dirty = true;
                 }
             });

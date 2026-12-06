@@ -537,9 +537,7 @@ impl App {
                     .filter(|&r| r >= want)
                     .min()
                     .unwrap_or(caps.res_x_max);
-                self.frame_states
-                    .previewing(&[self.frame], self.frame, &self.st);
-                self.repreview.previewing(&[self.frame]);
+                self.previewing(&[self.frame]);
                 self.progress_open = true;
                 self.pending_cover = c;
                 self.send(

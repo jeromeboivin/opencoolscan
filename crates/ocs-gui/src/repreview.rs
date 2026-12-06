@@ -32,6 +32,17 @@ pub fn invalidates(controls: &[Control]) -> bool {
     })
 }
 
+/// The frames whose previews and locks a write of settings made stale: of `written`
+/// (each frame with the controls that changed for it, as "Copy settings" reports them),
+/// those whose changes [`invalidate`](invalidates) them.
+pub fn stale(written: &[(u32, Vec<Control>)]) -> Vec<u32> {
+    written
+        .iter()
+        .filter(|(_, controls)| invalidates(controls))
+        .map(|&(f, _)| f)
+        .collect()
+}
+
 /// The frames to preview again after a change of `shown` (the frame shown) that also
 /// went to `others`: those of them with a preview (`previewed`), `shown` first.
 pub fn affected(shown: u32, others: &[u32], previewed: impl Fn(u32) -> bool) -> Vec<u32> {
@@ -280,6 +291,17 @@ mod tests {
         st.proc.brightness = 0.3;
         let controls = crate::sync::changed(&before, &FrameSettings::of(&st));
         assert!(!controls.is_empty() && !invalidates(&controls));
+    }
+
+    #[test]
+    fn copied_settings_make_stale_only_the_frames_whose_exposure_settings_changed() {
+        let copied = vec![
+            (2, vec![Control::MasterCurve, Control::FilmKind]),
+            (3, vec![Control::MasterCurve]),
+            (5, vec![Control::AnalogRed]),
+            (6, vec![]),
+        ];
+        assert_eq!(stale(&copied), vec![2, 5]);
     }
 
     #[test]
