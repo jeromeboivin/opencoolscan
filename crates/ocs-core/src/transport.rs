@@ -1,7 +1,7 @@
 //! Command transport.
 //!
 //! The Coolscan LS-40/LS-50/LS-5000 speak a SCSI-like command set tunnelled over
-//! two USB bulk endpoints with Nikon's own framing (recovered from coolscan3 and
+//! two USB bulk endpoints with Nikon's own framing (as in the SANE coolscan3 backend):
 //!
 //! 1. host → CDB (6 or 10 bytes)
 //! 2. host → `0xD0` ("phase query"), device → 1 byte phase:
@@ -21,6 +21,7 @@ pub const PHASE_NONE: u8 = 0x00;
 pub const PHASE_STATUS: u8 = 0x01;
 pub const PHASE_OUT: u8 = 0x02;
 pub const PHASE_IN: u8 = 0x03;
+/// Byte Nikon's own driver writes before reading the status block.
 pub const STATUS_REQUEST: u8 = 0x06;
 
 /// How the 8 status bytes are obtained after a command.
@@ -29,6 +30,7 @@ pub enum StatusMode {
     /// Read them directly (SANE coolscan2/coolscan3 behaviour; verified on a real
     /// LS-40 with firmware 1.20).
     Direct,
+    /// Write `0x06` first, then read (Nikon driver behaviour).
     Request,
 }
 

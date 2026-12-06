@@ -10,7 +10,8 @@ An open-source replacement for **Nikon Scan** on Linux, written in Rust, for the
 * Colour negatives, slides and B&W film, with IR dust removal, scratch removal, frame detection
   and batch scanning of a whole strip.
 
-SANE `coolscan2`/`coolscan3` backends. It is documented in [docs/PROTOCOL.md](docs/PROTOCOL.md).
+The scanner protocol is based on the SANE `coolscan2`/`coolscan3` backends and on observation of
+the scanner's USB traffic. It is documented in [docs/PROTOCOL.md](docs/PROTOCOL.md).
 
 > **Status: first version.** It has been tested on one real LS-40 (firmware 1.20) with the
 > SA-21 strip holder and B&W negatives. Colour film and the IR dust removal have been tested
@@ -88,7 +89,7 @@ The interface follows **Nikon Scan 4**: a scan window with its control area, a t
 (Layout Tools, Information, Crop, Curves, Color Balance, Unsharp Mask, LCH Editor,
 Digital ICE4 Advanced, Analog Gain, Scanner Extras, plus OpenCoolScan's own HDR / Dodge &
 Burn), the Preferences dialog and image
-windows, in a modern dark or light theme (View → Dark Theme). See
+windows, in a modern dark or light theme (View → Dark Theme).
 
 1. Insert the film holder. The scan window opens with the scanner's name in its title bar.
 2. Choose the film type (Positive, Neg (Color), Neg (Mono)) and the colour model.
@@ -228,7 +229,7 @@ cargo test --release
   processing pipeline
 * `crates/ocs-cli`: `ocs`
 * `crates/ocs-gui`: `opencoolscan` (egui)
-  repository.
+* `docs/PROTOCOL.md`: the scanner protocol
 
 ## Legal
 

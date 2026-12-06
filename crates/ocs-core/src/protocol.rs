@@ -1,7 +1,7 @@
 //! Nikon Coolscan SCSI-like command set.
 //!
-//!
-//! and is documented in `docs/PROTOCOL.md`.
+//! Based on the SANE `coolscan3` backend and on observation of the scanner's USB traffic,
+//! and documented in `docs/PROTOCOL.md`.
 
 use std::fmt;
 
@@ -36,6 +36,7 @@ pub mod op {
     pub const VENDOR_GET: u8 = 0xe1;
 }
 
+/// Sub-operations of the vendor E0/E1 commands .
 pub mod vendor {
     /// Autofocus at a point (E0, 9 bytes: 0, x BE32, y BE32).
     pub const AUTOFOCUS: u8 = 0xa0;

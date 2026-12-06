@@ -1,7 +1,7 @@
 # Nikon Coolscan USB protocol (LS-40 / LS-50 / LS-5000)
 
-
-* `libsane-coolscan2.so` / `libsane-coolscan3.so` (stripped SANE binaries shipped by the OS),
+Based on the SANE `coolscan2` / `coolscan3` backends and on observation of the scanner's USB
+traffic.
 
 ## USB ids
 
@@ -26,6 +26,7 @@ Max 2900 dpi (min 90, any 2900/n), 12 bits per sample, scan area 2870 × 4332 px
 4. device → 8 status bytes: `[1] & 0x0F` sense key, `[2]` ASC, `[3]` ASCQ
 
 **Status framing (verified on a real LS-40, firmware 1.20)**: the 8 status bytes are read
+directly after the data phase, as the SANE backends do. Nikon's own driver writes an extra
 `06` byte first; that variant can still be forced with `OCS_STATUS_MODE=nikon`.
 
 **Desynchronisation**: sending more data-out bytes than the CDB declares leaves the extra bytes in
@@ -53,6 +54,7 @@ Status interpretation: key 0 ready; 2/04 busy; 2/3A no film holder; 9/80/06–07
 | `E0 00 ss 00 00 00 00 00 ll 00` + ll bytes, then `C1 00 00 00 00 00` | Vendor operation + execute |
 | `E1 00 C1 00 00 00 00 00 0D 00` | Read focus position (BE32 at bytes 1..4) |
 
+Vendor sub-operations (`ss`, as used by the vendor driver): `A0` autofocus at x,y (9 bytes: `00 x32 y32`),
 `C1` set focus (9 bytes: `00 pos32 00 00 00 00`), `D0` eject, `D1` load/feed (13 zero bytes);
 also present but not used yet: `81 90 91 A1 B0–B4 C0 D2 D3 D5 D6`.
 
@@ -117,6 +119,7 @@ ASCII object names: `01` "6Strip" (adapter type), `40` "SCAN Motor", `41` "AF Mo
 `E1 00 <obj> …` reads objects `40`, `41`, `46`, `81`, `91`, `A0` (last AF point), `B3`, `B4`,
 `C0`, `C1` (focus), `D2`, `D6`; none of them exposes a frame list.
 
+How the vendor driver reads them:
 
 * Page C1 byte `0x0E` is the page number holding the **film adapter name** and byte `0x0F`
   the page of the adapter object (`01` and `46` above). Byte `0x04` bit 0 and the bytes at

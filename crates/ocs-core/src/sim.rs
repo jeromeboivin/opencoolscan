@@ -39,8 +39,7 @@ pub struct SimConfig {
     /// Shift of the exposed pictures along the strip, in max-res pixels (real strips are
     /// rarely aligned with the holder slots).
     pub picture_shift: u32,
-    /// Report the film adapter's VPD pages in page C1 (as the real scanner does). Nikon Scan
-    /// capability the simulator does not model yet.
+    /// Report the film adapter's VPD pages in page C1 (as the real scanner does).
     pub adapter_pages: bool,
     /// Longest exposure the lamp/CCD accepts (device units); longer requests are clamped,
     /// like a scanner that cannot expose a dense negative any longer.
@@ -504,6 +503,7 @@ impl SimDevice {
         };
         let put32 =
             |r: &mut Vec<u8>, o: usize, v: u32| r[o..o + 4].copy_from_slice(&v.to_be_bytes());
+        // VPD pages holding the film adapter name and the adapter object
         if self.cfg.adapter_pages {
             r[0x0e] = 0x01;
             r[0x0f] = 0x46;
