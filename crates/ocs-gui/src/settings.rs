@@ -462,6 +462,17 @@ impl GuiSettings {
         }
     }
 
+    /// A new film or a new session starts from the user's settings if it set some
+    /// (Settings > Set User Settings), else from the defaults (landscape, nothing
+    /// adjusted): the frame settings of the palette go back, the scan-wide ones (output
+    /// folder, naming, resolution), the preferences and the layout stay.
+    pub fn reset_frame_settings(&mut self) {
+        let base = self.user_settings.as_deref().cloned().unwrap_or_default();
+        let mut fs = FrameSettings::of(&base);
+        fs.hdr_ev = 0.0;
+        fs.store(self);
+    }
+
     /// Replace the scan-window settings, keeping preferences, layout and the HDR of the
     /// frame shown (chosen frame by frame, never loaded).
     pub fn apply_scan_settings(&mut self, s: &GuiSettings) {
@@ -742,6 +753,28 @@ mod tests {
         st.hdr_ev = 0.0;
         st.apply_scan_settings(&loaded);
         assert_eq!(st.hdr_ev, 0.0);
+    }
+
+    #[test]
+    fn a_new_film_starts_from_landscape_and_unadjusted_settings() {
+        let mut st = GuiSettings::default();
+        st.proc.rotate = 0;
+        st.proc.flip = true;
+        st.proc.curve.points = vec![(0.0, 0.0), (0.5, 0.7), (1.0, 1.0)];
+        st.analog_ev = [0.5, 0.0, 0.0, 0.0];
+        st.hdr_ev = 1.0;
+        st.dpi = 966;
+        st.reset_frame_settings();
+        assert_eq!(FrameSettings::of(&st), FrameSettings::of(&GuiSettings::default()));
+        assert_eq!(st.proc.rotate, 3);
+        assert_eq!(st.dpi, 966);
+
+        // the user's own settings are the baseline when it set some
+        let mut mine = GuiSettings::default();
+        mine.proc.rotate = 1;
+        st.user_settings = Some(Box::new(mine));
+        st.reset_frame_settings();
+        assert_eq!(st.proc.rotate, 1);
     }
 
     #[test]

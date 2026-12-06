@@ -397,6 +397,9 @@ impl App {
         let ctx2 = cc.egui_ctx.clone();
         docview::spawn(rx_job, tx_done, move || ctx2.request_repaint());
         let mut st = settings::load();
+        // each session starts from landscape and unadjusted settings, whatever the last
+        // one left in the palette
+        st.reset_frame_settings();
         theme::apply(&cc.egui_ctx, st.prefs.dark_theme);
         if st.expanded.len() < crate::palettes::PALETTES.len() {
             st.expanded.resize(crate::palettes::PALETTES.len(), false);
@@ -1034,7 +1037,14 @@ impl App {
     pub fn frame_preview_settings(&self, frame: u32, natural: bool) -> ProcessSettings {
         let (mut s, crop) = match self.frame_states.own_settings(frame, self.frame) {
             Some(fs) => (docview::effective(&fs.edit, natural), &fs.crop),
-            None => (self.effective_proc(natural), &self.st.crop),
+            None => {
+                let mut s = self.effective_proc(natural);
+                if let Some((rotate, flip)) = self.frame_states.own_orientation(frame, self.frame) {
+                    s.rotate = rotate;
+                    s.flip = flip;
+                }
+                (s, &self.st.crop)
+            }
         };
         s.final_res = Some(self.dpi_for(crop));
         s.keep_ir = false;
@@ -1306,6 +1316,7 @@ impl App {
             });
             // new film: the vignettes, previews and positions of the old one are gone
             self.forget_film();
+            self.st.reset_frame_settings();
             self.st.offset_mm = 0.0;
             self.drawer_open = true;
             self.auto_overview = frames > 1 && self.st.prefs.auto.thumbs_on_insert;
@@ -1719,12 +1730,21 @@ impl App {
         }
     }
 
+    /// A picture's orientation is its own: the other frames keep theirs.
+    fn pin_orientation(&mut self) {
+        if self.target == Target::Scan {
+            self.frame_states.pin_orientation(&self.st);
+        }
+    }
+
     pub fn rotate(&mut self, cw: bool) {
+        self.pin_orientation();
         self.st.proc.rotate = (self.st.proc.rotate + if cw { 1 } else { 3 }) % 4;
         self.proc_dirty = true;
     }
 
     pub fn flip(&mut self, horizontal: bool) {
+        self.pin_orientation();
         // vertical flip = horizontal flip + half turn
         self.st.proc.flip = !self.st.proc.flip;
         if !horizontal {
@@ -1774,6 +1794,7 @@ impl App {
                     self.scan_window_open = true;
                     self.status = "Ready.".into();
                     self.forget_film();
+                    self.st.reset_frame_settings();
                     let multi = self.device.as_ref().is_some_and(|d| d.caps.frames > 1);
                     self.auto_overview = multi && self.st.prefs.auto.thumbs_on_insert;
                 }
@@ -3616,18 +3637,6 @@ fn sep(ui: &mut egui::Ui) {
     );
 }
 
-/// Rotation of the strip vignettes: always landscape, upright. The LS-40 reads 35 mm
-/// frames upright, turned a quarter clockwise: 270° brings them back. A landscape
-/// rotation the user chose (film inserted the other way) is kept; a portrait one (0° or
-/// 180°, set for one vertical picture) says nothing about the strip, so it is ignored.
-pub fn strip_rotation(rotate: u8) -> u8 {
-    if rotate % 2 == 1 {
-        rotate % 4
-    } else {
-        3
-    }
-}
-
 pub use ocs_core::output::ext_of;
 
 pub fn fmt_label(f: Format) -> &'static str {
@@ -3786,20 +3795,4 @@ fn waiting_scan_line(frames: &[u32]) -> String {
         .collect::<Vec<_>>()
         .join(", ");
     format!("Scan of frame(s) {list} (after the previews)")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::strip_rotation;
-
-    #[test]
-    fn vignettes_are_upright_landscape_whatever_the_preview_rotation() {
-        // a portrait rotation (set for a vertical picture) says nothing about which way
-        // the strip's landscape frames are upright: the scanner's own way (270°)
-        assert_eq!(strip_rotation(0), 3);
-        assert_eq!(strip_rotation(2), 3);
-        // a landscape rotation chosen by the user (film inserted the other way) is kept
-        assert_eq!(strip_rotation(1), 1);
-        assert_eq!(strip_rotation(3), 3);
-    }
 }

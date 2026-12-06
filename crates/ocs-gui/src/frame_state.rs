@@ -135,6 +135,21 @@ pub struct Synced {
 #[derive(Debug, Default)]
 pub struct FrameStates {
     frames: BTreeMap<u32, FrameState>,
+    /// Rotation and flip frames without settings of their own start with, once the
+    /// picture of one of them was turned (until then they all follow the palette).
+    /// A picture's orientation is its own: turning the frame shown must not turn the
+    /// frames that merely follow the palette.
+    default_orient: Option<Orient>,
+    /// The orientation of frames without settings of their own that left the preview
+    /// area turned another way than `default_orient`.
+    orient: BTreeMap<u32, Orient>,
+}
+
+/// Rotation (quarter turns) and flip of a picture.
+type Orient = (u8, bool);
+
+fn orient_of(st: &GuiSettings) -> Orient {
+    (st.proc.rotate, st.proc.flip)
 }
 
 impl FrameStates {
@@ -143,6 +158,7 @@ impl FrameStates {
     /// but for `shown` itself, whose HDR is the palette's, and for a frame that chose its
     /// HDR before, which keeps it.
     pub fn previewing(&mut self, frames: &[u32], shown: u32, st: &GuiSettings) {
+        let palette = FrameSettings::of(st);
         for &f in frames {
             let hdr = match self.frames.get(&f) {
                 Some(s) => match s.hdr_only() {
@@ -154,9 +170,10 @@ impl FrameStates {
             let state = if f == shown {
                 FrameState::new(st)
             } else {
-                FrameState::adopting(&FrameSettings::of(st), hdr)
+                FrameState::adopting(&self.oriented(f, &palette), hdr)
             };
             self.frames.insert(f, state);
+            self.orient.remove(&f);
         }
     }
 
@@ -167,6 +184,10 @@ impl FrameStates {
     pub fn show(&mut self, from: u32, to: u32, st: &mut GuiSettings) {
         if from == to {
             return;
+        }
+        // a frame without settings of its own keeps the orientation it was left with
+        if self.default_orient.is_some() && self.own_settings(from, to).is_none() {
+            self.orient.insert(from, orient_of(st));
         }
         match self.frames.get_mut(&from) {
             Some(FrameState {
@@ -192,6 +213,43 @@ impl FrameStates {
             Some(Own::Hdr(h)) => h.store_in_palette(st),
             None => st.hdr_ev = 0.0,
         }
+        if !matches!(self.frames.get(&to).map(|s| &s.own), Some(Own::Settings(_))) {
+            if let Some((rotate, flip)) = self.orientation(to) {
+                st.proc.rotate = rotate;
+                st.proc.flip = flip;
+            }
+        }
+    }
+
+    /// The picture of the frame shown is about to be turned or flipped: from now on the
+    /// frames without settings of their own keep the orientation they have now.
+    pub fn pin_orientation(&mut self, st: &GuiSettings) {
+        self.default_orient.get_or_insert_with(|| orient_of(st));
+    }
+
+    /// The orientation of `frame` if it differs from the palette's, because it has no
+    /// settings of its own and another frame was turned (`None`: it follows the palette).
+    fn orientation(&self, frame: u32) -> Option<Orient> {
+        self.orient.get(&frame).copied().or(self.default_orient)
+    }
+
+    /// `fs` (the palette's settings) as `frame`, which has none of its own, sees them.
+    fn oriented(&self, frame: u32, fs: &FrameSettings) -> FrameSettings {
+        let mut fs = fs.clone();
+        if let Some((rotate, flip)) = self.orientation(frame) {
+            fs.edit.proc.rotate = rotate;
+            fs.edit.proc.flip = flip;
+        }
+        fs
+    }
+
+    /// The rotation and flip `frame` is previewed and scanned with when it is not the
+    /// frame shown and has no settings of its own, `None` if they are the palette's.
+    pub fn own_orientation(&self, frame: u32, shown: u32) -> Option<(u8, bool)> {
+        if frame == shown || self.own_settings(frame, shown).is_some() {
+            return None;
+        }
+        self.orientation(frame)
     }
 
     /// The settings `frame` is previewed or scanned with, `shown` being the frame in
@@ -202,7 +260,7 @@ impl FrameStates {
             Some(s) => s.clone(),
             None if frame == shown => FrameSettings::of(st),
             None => adopted(
-                &FrameSettings::of(st),
+                &self.oriented(frame, &FrameSettings::of(st)),
                 self.frames.get(&frame).and_then(FrameState::hdr_only),
             ),
         }
@@ -265,14 +323,16 @@ impl FrameStates {
     ) -> Vec<(u32, Vec<Control>)> {
         let mut written = vec![];
         for &f in frames.iter().filter(|&&f| f != shown) {
+            let base = self.oriented(f, base);
+            self.orient.remove(&f);
             let state = self
                 .frames
                 .entry(f)
-                .or_insert_with(|| FrameState::adopting(base, None));
+                .or_insert_with(|| FrameState::adopting(&base, None));
             if let Some(h) = state.hdr_only() {
                 *state = FrameState {
                     locked: state.locked,
-                    ..FrameState::adopting(base, Some(h))
+                    ..FrameState::adopting(&base, Some(h))
                 };
             }
             let Own::Settings(s) = &mut state.own else {
@@ -322,6 +382,8 @@ impl FrameStates {
     /// The film changed (or its frames did): every frame's state goes.
     pub fn forget_film(&mut self) {
         self.frames.clear();
+        self.orient.clear();
+        self.default_orient = None;
     }
 }
 
@@ -337,6 +399,28 @@ mod tests {
 
     fn mid(fs: &crate::settings::FrameSettings) -> f32 {
         fs.edit.proc.curve.points[1].1
+    }
+
+    #[test]
+    fn turning_the_frame_shown_leaves_the_others_as_they_were() {
+        let mut st = GuiSettings::default();
+        st.proc.rotate = 3;
+        let mut frames = FrameStates::default();
+        // frame 1 turned to portrait
+        frames.pin_orientation(&st);
+        st.proc.rotate = 0;
+        // the others, never previewed, keep the landscape orientation
+        assert_eq!(frames.settings_for(2, 1, &st).edit.proc.rotate, 3);
+        assert_eq!(frames.own_orientation(2, 1), Some((3, false)));
+        // showing frame 2 puts its orientation in the palette, frame 1 keeps its own
+        frames.show(1, 2, &mut st);
+        assert_eq!(st.proc.rotate, 3);
+        assert_eq!(frames.settings_for(1, 2, &st).edit.proc.rotate, 0);
+        // back to frame 1, then previewing frame 3 with frame 1 shown
+        frames.show(2, 1, &mut st);
+        assert_eq!(st.proc.rotate, 0);
+        frames.previewing(&[3], 1, &st);
+        assert_eq!(frames.settings_for(3, 1, &st).edit.proc.rotate, 3);
     }
 
     #[test]

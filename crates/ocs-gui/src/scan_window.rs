@@ -1309,11 +1309,9 @@ impl App {
             });
             return;
         }
-        // each vignette with its frame's own settings, always landscape like Nikon Scan's
-        // strip
+        // each vignette with its frame's own settings, rotation and flip included
         let vignette = |f: u32| {
             let mut s = self.frame_preview_settings(f, false);
-            s.rotate = crate::app::strip_rotation(s.rotate);
             s.dust = ocs_core::process::DustMode::Off;
             s.unscratch = 0.0;
             s.despot = false;
