@@ -29,15 +29,63 @@ pub fn preview(
     scan_frame(sc, &p, progress)
 }
 
+/// How far the film still travels past the end of the last holder slot (≈60 px at
+/// 2900 dpi measured on a real LS-40).
+pub const END_OVERSHOOT_MM: f64 = 0.5;
+
+/// Where the film stops, in strip coordinates: no window can read further along the strip
+/// (a strip adapter; a slide mount has no such limit worth modelling).
+pub fn film_end_mm(caps: &crate::protocol::Capabilities) -> f64 {
+    caps.frames.max(1) as f64 * caps.frame_offset as f64 * caps.unit_mm + END_OVERSHOOT_MM
+}
+
+/// Shorten the window of `p` so that it ends where the film does. Past that point the
+/// scanner keeps reading one stalled line, which would show as a band of streaks; a
+/// frame pushed towards the strip end therefore loses what is out of reach instead.
+/// Returns whether the window was shortened.
+pub fn clamp_to_reach(p: &mut ScanParams, caps: &crate::protocol::Capabilities) -> bool {
+    if caps.frames <= 1 {
+        return false;
+    }
+    let pitch_mm = caps.frame_offset as f64 * caps.unit_mm;
+    let full = caps.boundary_y as f64 * caps.unit_mm;
+    let (a0, a1) = p
+        .area
+        .map(|a| (a.y0.min(a.y1), a.y0.max(a.y1)))
+        .unwrap_or((0.0, full));
+    let origin = (p.frame.max(1) - 1) as f64 * pitch_mm + p.offset_mm;
+    let room = film_end_mm(caps) - origin;
+    if a1 <= room + 1e-9 {
+        return false;
+    }
+    // keep a sliver at least: a window wholly out of reach is reported by the scan itself
+    let y1 = room.max(a0 + 0.5);
+    let (x0, x1) = p
+        .area
+        .map(|a| (a.x0, a.x1))
+        .unwrap_or((0.0, caps.boundary_x as f64 * caps.unit_mm));
+    p.area = Some(crate::scanner::AreaMm {
+        x0,
+        x1,
+        y0: a0,
+        y1,
+    });
+    true
+}
+
 /// Scan what `p` describes (frame slot + film offset + area) without ever running past
 /// a holder slot end: the window is converted to strip coordinates and scanned with
-/// [`scan_span`] (a single window when it fits inside its slot).
+/// [`scan_span`] (a single window when it fits inside its slot). The window is first
+/// shortened to what the film can reach ([`clamp_to_reach`]).
 pub fn scan_frame(
     sc: &mut Scanner,
     p: &ScanParams,
     progress: &mut dyn FnMut(Progress) -> bool,
 ) -> Result<RawImage> {
     let caps = sc.caps.clone();
+    let mut clamped = p.clone();
+    clamp_to_reach(&mut clamped, &caps);
+    let p = &clamped;
     let pitch_mm = caps.frame_offset as f64 * caps.unit_mm;
     let full = caps.boundary_y as f64 * caps.unit_mm;
     let (a0, a1) = p
@@ -501,7 +549,8 @@ pub fn scan_span(
         // A stall can only happen where the window ran into the slot end: look for the
         // repeated-line signature from just before that point.
         let slot_end_row = ((slot_end - cur) / mm_per_row).floor() as i64;
-        let stalled = if k + 1 < slots && (slot_end_row as usize) < raw.height as usize + 1 {
+        // (the last slot ends where the film does: the stall there is searched too)
+        let stalled = if (slot_end_row as usize) < raw.height as usize + 1 {
             let from = (slot_end_row - (0.3 / mm_per_row) as i64).max(1) as usize;
             stall_start(&raw, from)
                 .map(|r| raw.height as usize - r)
@@ -543,7 +592,8 @@ pub fn scan_span(
             params.exposure = e;
         }
         params.auto_exposure = crate::scanner::AutoExposure::Off;
-        if end >= y1_mm - 0.5 {
+        if end >= y1_mm - 0.5 || k + 1 >= slots {
+            // done, or the film ended: nothing lies beyond the last slot
             break;
         }
         let next = if stalled > 0 && end >= slot_end - 0.5 {

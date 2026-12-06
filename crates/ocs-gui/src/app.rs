@@ -730,6 +730,22 @@ impl App {
         if delta_mm == 0.0 {
             return;
         }
+        // a frame alone cannot go past the end of the film: the scanner would only read
+        // one stalled line there (frame 1 moves the whole strip, which stays free)
+        let delta_mm = match self.reach_room(frame) {
+            Some(room) if frame > 1 && delta_mm > 0.0 && delta_mm > room => {
+                let line = format!(
+                    "Frame {frame} is at the end of the film: it cannot move further that way."
+                );
+                log::info!("{line}");
+                self.log.push(line);
+                room.max(0.0)
+            }
+            _ => delta_mm,
+        };
+        if delta_mm == 0.0 {
+            return;
+        }
         // the frames moved that had a preview are previewed again where they are now
         let moved: Vec<u32> = if frame <= 1 {
             let others: Vec<u32> = self.real_previews.iter().copied().collect();
@@ -1057,7 +1073,7 @@ impl App {
             return None;
         }
         let wmm = caps.boundary_x as f64 * caps.unit_mm;
-        let hmm = caps.boundary_y as f64 * caps.unit_mm;
+        let hmm = self.slot_window_mm(frame, caps);
         Some(AreaMm {
             x0: c.u0 as f64 * wmm,
             y0: c.v0 as f64 * hmm,
@@ -1192,6 +1208,8 @@ impl App {
                     workflow::params_for_detected(&p, f, caps, workflow::DETECTED_MARGIN_MM);
                 q.offset_mm +=
                     self.st.offset_mm + self.frame_offsets.get(&frame).copied().unwrap_or(0.0);
+                // the preview shows what the film can reach: a crop is a part of that
+                workflow::clamp_to_reach(&mut q, caps);
                 if let (Some(c), Some(a)) = (user_crop, q.area) {
                     let c = c.norm();
                     let (w, h) = (a.x1 - a.x0, a.y1 - a.y0);
@@ -1205,7 +1223,42 @@ impl App {
                 p = q;
             }
         }
+        if let Some(caps) = self.caps() {
+            workflow::clamp_to_reach(&mut p, caps);
+        }
         p
+    }
+
+    /// Length in mm of the window of `frame` in its holder slot, shortened where the film
+    /// ends (the last frames, moved towards the strip end).
+    fn slot_window_mm(&self, frame: u32, caps: &Capabilities) -> f64 {
+        let mut p = ScanParams {
+            frame,
+            offset_mm: self.st.offset_mm + self.frame_offsets.get(&frame).copied().unwrap_or(0.0),
+            ..Default::default()
+        };
+        workflow::clamp_to_reach(&mut p, caps);
+        p.area
+            .map_or(caps.boundary_y as f64 * caps.unit_mm, |a| a.y1 - a.y0)
+    }
+
+    /// How far (mm) `frame`'s picture can still move towards the strip end before the
+    /// film ends; negative when it is already beyond.
+    pub fn reach_room(&self, frame: u32) -> Option<f64> {
+        let caps = self.caps()?;
+        if caps.frames <= 1 {
+            return None;
+        }
+        let off = self.st.offset_mm + self.frame_offsets.get(&frame).copied().unwrap_or(0.0);
+        let picture_end = match &self.layout {
+            Some(l) if !l.is_empty() => l.get(frame as usize - 1)?.y1_mm + off,
+            _ => {
+                (frame - 1) as f64 * caps.frame_offset as f64 * caps.unit_mm
+                    + off
+                    + caps.boundary_y as f64 * caps.unit_mm
+            }
+        };
+        Some(workflow::film_end_mm(caps) - picture_end)
     }
 
     pub fn n_frames(&self) -> u32 {

@@ -567,3 +567,73 @@ fn open_recovers_when_mode_select_is_refused_once() {
     assert_eq!(sc.caps.frames, 6);
     assert_eq!(recovered.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
+
+/// The last frame pushed towards the strip end: the film stops there and the scanner would
+/// keep reading one stalled line. The window is shortened to what the film reaches, and
+/// whatever stalled is trimmed, so no band of repeated lines ends the image.
+#[test]
+fn last_frame_pushed_past_the_film_end_has_no_stalled_band() {
+    let mut sc = open(SimConfig::default());
+    let p = ScanParams {
+        dpi: 290,
+        frame: 6,
+        offset_mm: 2.0,
+        ..Default::default()
+    };
+    let full = ocs_core::workflow::scan_frame(
+        &mut sc,
+        &ScanParams {
+            offset_mm: 0.0,
+            ..p.clone()
+        },
+        &mut |_| true,
+    )
+    .unwrap();
+    let raw = ocs_core::workflow::scan_frame(&mut sc, &p, &mut |_| true).unwrap();
+    assert!(
+        raw.height < full.height,
+        "window not shortened: {} rows",
+        raw.height
+    );
+    // the last rows are film, not copies of one line
+    let w = raw.width as usize * raw.channels as usize;
+    let h = raw.height as usize;
+    let repeated = (h - 8..h - 1)
+        .filter(|&r| raw.data[r * w..(r + 1) * w] == raw.data[(r + 1) * w..(r + 2) * w])
+        .count();
+    assert!(repeated <= 1, "{repeated} of the last rows repeat a line");
+}
+
+#[test]
+fn clamp_to_reach_only_shortens_windows_that_pass_the_film_end() {
+    use ocs_core::workflow::{clamp_to_reach, film_end_mm};
+    let sc = open(SimConfig::default());
+    let caps = sc.caps.clone();
+    let full = caps.boundary_y as f64 * caps.unit_mm;
+    let pitch = caps.frame_offset as f64 * caps.unit_mm;
+    // in reach: untouched
+    let mut p = ScanParams {
+        frame: 6,
+        ..Default::default()
+    };
+    assert!(!clamp_to_reach(&mut p, &caps));
+    assert!(p.area.is_none());
+    // pushed 2 mm past: ends where the film does
+    let mut p = ScanParams {
+        frame: 6,
+        offset_mm: 2.0,
+        ..Default::default()
+    };
+    assert!(clamp_to_reach(&mut p, &caps));
+    let a = p.area.unwrap();
+    assert!((5.0 * pitch + 2.0 + a.y1 - film_end_mm(&caps)).abs() < 1e-9);
+    assert!(a.y1 < full);
+    assert_eq!((a.x0, a.y0), (0.0, 0.0));
+    // another frame moved the same way is still far from the end
+    let mut p = ScanParams {
+        frame: 3,
+        offset_mm: 2.0,
+        ..Default::default()
+    };
+    assert!(!clamp_to_reach(&mut p, &caps));
+}
