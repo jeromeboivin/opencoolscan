@@ -98,18 +98,8 @@ impl App {
         self.scan_window_open = open;
         // a click in the scan window makes it the window edited by the tool palette
         if let Some(ir) = shown {
-            let pressed = ctx.input(|i| {
-                if i.pointer.primary_pressed() {
-                    i.pointer.press_origin()
-                } else {
-                    None
-                }
-            });
-            if let Some(p) = pressed {
-                if ir.response.rect.contains(p) && ctx.layer_id_at(p) == Some(ir.response.layer_id)
-                {
-                    self.activate(crate::app::Target::Scan);
-                }
+            if crate::app::pressed_on(ctx, &ir.response) {
+                self.activate(crate::app::Target::Scan);
             }
         }
         if toggle_max {

@@ -3281,19 +3281,8 @@ impl App {
                 d.scroll = out.state.offset;
             });
             if let Some(ir) = resp {
-                let pressed = ctx.input(|i| {
-                    if i.pointer.primary_pressed() {
-                        i.pointer.press_origin()
-                    } else {
-                        None
-                    }
-                });
-                if let Some(p) = pressed {
-                    if ir.response.rect.contains(p)
-                        && ctx.layer_id_at(p) == Some(ir.response.layer_id)
-                    {
-                        activate = Some(Target::Doc(d.id));
-                    }
+                if pressed_on(ctx, &ir.response) {
+                    activate = Some(Target::Doc(d.id));
                 }
             }
             if toggle_max {
@@ -3369,6 +3358,27 @@ impl App {
         self.save_closed_docs();
         self.docs.retain(|d| d.open);
     }
+}
+
+/// Whether the primary button went down on the window `r` (the topmost thing there) during
+/// this frame. The press event itself is read: `press_origin` is already cleared when the
+/// button came up in the same frame, which a quick click does on a slow frame.
+pub fn pressed_on(ctx: &egui::Context, r: &egui::Response) -> bool {
+    let pos = ctx.input(|i| press_pos(&i.events));
+    pos.is_some_and(|p| r.rect.contains(p) && ctx.layer_id_at(p) == Some(r.layer_id))
+}
+
+/// Where the primary button went down in `events`, if it did.
+fn press_pos(events: &[egui::Event]) -> Option<egui::Pos2> {
+    events.iter().find_map(|e| match e {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            ..
+        } => Some(*pos),
+        _ => None,
+    })
 }
 
 /// The crop marquee of an image window's crop tool, over the whole (uncropped) picture
@@ -3795,4 +3805,55 @@ fn waiting_scan_line(frames: &[u32]) -> String {
         .collect::<Vec<_>>()
         .join(", ");
     format!("Scan of frame(s) {list} (after the previews)")
+}
+
+#[cfg(test)]
+mod press_tests {
+    use super::*;
+
+    fn button(pos: egui::Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        }
+    }
+
+    /// A click whose press and release arrive in one frame still focuses the window it
+    /// went down on (egui forgets `press_origin` by then).
+    #[test]
+    fn a_click_within_one_frame_focuses_the_window() {
+        let ctx = egui::Context::default();
+        let at = egui::pos2(120.0, 90.0);
+        let run = |events: Vec<egui::Event>| {
+            let mut hit = false;
+            let input = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                let r = egui::Window::new("w")
+                    .fixed_pos(egui::pos2(100.0, 60.0))
+                    .fixed_size(egui::vec2(200.0, 100.0))
+                    .show(ctx, |_| {});
+                hit = pressed_on(ctx, &r.unwrap().response);
+            });
+            hit
+        };
+        // the window is laid out (and its layer known) before the click
+        run(vec![]);
+        assert!(!run(vec![]), "no click, no focus");
+        assert!(run(vec![
+            egui::Event::PointerMoved(at),
+            button(at, true),
+            button(at, false)
+        ]));
+        let outside = egui::pos2(900.0, 900.0);
+        assert!(!run(vec![
+            egui::Event::PointerMoved(outside),
+            button(outside, true),
+            button(outside, false)
+        ]));
+    }
 }
