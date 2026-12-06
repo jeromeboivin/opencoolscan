@@ -147,6 +147,8 @@ Roll12/raw/scan007.xmp          the edits, saved automatically
 
 ### HDR scanning and dodge & burn
 
+![HDR scan of a Ferris wheel, San Francisco: the split view compares the single exposure (left) with the three-exposure HDR fusion (right)](docs/screenshot-hdr.png)
+
 * **Scanner Extras → HDR Scanning** (±1, ±1.5, ±2 or ±3 EV), a choice for the frame
   shown only (for the under- or overexposed ones): frames start without it, it never goes
   to other frames, an **HDR** badge marks the vignettes of the frames that have it, and one
