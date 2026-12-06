@@ -216,7 +216,18 @@ impl Scanner {
         })?;
         s.refresh_capabilities()?;
         s.wait_ready(true)?;
-        s.check(cmd::mode_select(s.caps.res_x_max as u16), 0)?;
+        match s.check(cmd::mode_select(s.caps.res_x_max as u16), 0) {
+            Ok(_) => {}
+            Err(Error::Sense(sense)) => {
+                // A previous program that died mid-command leaves the command parser out
+                // of step: MODE SELECT then gets no data phase and is refused (05/2c).
+                warn!("MODE SELECT refused ({sense}); resynchronising");
+                s.t.recover()?;
+                s.wait_ready(true)?;
+                s.check(cmd::mode_select(s.caps.res_x_max as u16), 0)?;
+            }
+            Err(e) => return Err(e),
+        }
         s.check(cmd::reserve_unit(), 0)?;
         s.reserved = true;
         Ok(s)
