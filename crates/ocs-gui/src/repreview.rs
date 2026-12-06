@@ -9,6 +9,7 @@
 
 use std::time::{Duration, Instant};
 
+use crate::settings::FrameSettings;
 use crate::sync::Control;
 
 /// How long the settings must stay put before the queue starts (a slider being dragged
@@ -53,6 +54,24 @@ pub fn affected(shown: u32, others: &[u32], previewed: impl Fn(u32) -> bool) -> 
         }
     }
     v
+}
+
+/// The frames to preview again after settings were loaded (Settings > Load, Import,
+/// Reset) for the frame shown, `shown`, whose settings went from `before` to `after`:
+/// loaded settings are the shown frame's alone, never synced to the selection, so only
+/// `shown`, if it has a preview (`previewed`) and they change its film type, auto
+/// exposure mode, exposure or analog gain.
+pub fn loaded(
+    shown: u32,
+    before: &FrameSettings,
+    after: &FrameSettings,
+    previewed: impl Fn(u32) -> bool,
+) -> Vec<u32> {
+    if invalidates(&crate::sync::changed(before, after)) {
+        affected(shown, &[], previewed)
+    } else {
+        vec![]
+    }
 }
 
 /// What the app should do now.
@@ -205,7 +224,6 @@ mod tests {
     use super::*;
     use std::time::{Duration, Instant};
 
-    use crate::settings::FrameSettings;
     use crate::sync::Control;
 
     fn ms(t: Instant, ms: u64) -> Instant {
@@ -231,6 +249,33 @@ mod tests {
             q.poll(ms(t, DEBOUNCE_MS + 10), true, 0),
             Poll::Wait,
             "running"
+        );
+    }
+
+    #[test]
+    fn loaded_settings_re_preview_the_shown_frame_alone() {
+        use crate::settings::GuiSettings;
+        // frames 1 to 4 selected and previewed, frame 2 shown
+        let st = GuiSettings::default();
+        let before = FrameSettings::of(&st);
+        let mut exposure = st.clone();
+        exposure.analog_ev[0] = 0.5;
+        exposure.proc.curve.points = vec![(0.0, 0.0), (0.5, 0.7), (1.0, 1.0)];
+        assert_eq!(
+            loaded(2, &before, &FrameSettings::of(&exposure), |_| true),
+            vec![2]
+        );
+        // settings that keep its exposure keep its preview
+        let mut curve = st.clone();
+        curve.proc.curve.points = vec![(0.0, 0.0), (0.5, 0.7), (1.0, 1.0)];
+        assert_eq!(
+            loaded(2, &before, &FrameSettings::of(&curve), |_| true),
+            Vec::<u32>::new()
+        );
+        // and a frame without a preview has none to make again
+        assert_eq!(
+            loaded(2, &before, &FrameSettings::of(&exposure), |f| f != 2),
+            Vec::<u32>::new()
         );
     }
 

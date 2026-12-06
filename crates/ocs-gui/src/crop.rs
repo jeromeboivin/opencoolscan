@@ -4,6 +4,9 @@
 
 use eframe::egui::{Pos2, Rect, Vec2};
 
+use crate::app::{disp_to_src, src_to_disp, Crop};
+use crate::settings::CropSettings;
+
 /// Part of the marquee the pointer grabbed.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Grip {
@@ -200,9 +203,74 @@ pub fn largest(k: f32) -> Rect {
     Rect::from_center_size(Pos2::new(0.5, 0.5), Vec2::new(w, h))
 }
 
+/// The ratio the Crop palette `crop` imposes on the marquee, in normalised display
+/// coordinates of a preview covering the part `cover` of a frame of `frame_mm` (as
+/// scanned) shown turned `q` quarter turns: the ratio × displayed height / displayed
+/// width. `None` for a free ratio.
+pub fn display_ratio(cover: Crop, frame_mm: (f32, f32), q: u8, crop: &CropSettings) -> Option<f32> {
+    let (fw, fh) = frame_mm;
+    let rot = q % 2 == 1;
+    let (cw, ch) = ((cover.u1 - cover.u0) * fw, (cover.v1 - cover.v0) * fh);
+    let (wd, hd) = if rot { (ch, cw) } else { (cw, ch) };
+    let frame_ratio = if rot { fh / fw } else { fw / fh };
+    crop.aspect
+        .ratio(frame_ratio, crop.aspect_custom, crop.portrait)
+        .map(|r| r * hd / wd.max(1e-6))
+}
+
+/// A frame's marquee `c` (frame coordinates) made to the ratio of the Crop palette
+/// `crop` around its centre (keeping its width as shown, or its height when the width
+/// would not fit), or with no marquee the largest one of that ratio, inside the part
+/// `cover` of the frame its preview shows. `frame_mm`: the frame's size as scanned;
+/// `q` and `flip`: how it is shown (quarter turns, mirrored). `None` for a free ratio.
+pub fn refit(
+    c: Option<Crop>,
+    cover: Crop,
+    frame_mm: (f32, f32),
+    q: u8,
+    flip: bool,
+    crop: &CropSettings,
+) -> Option<Crop> {
+    let k = display_ratio(cover, frame_mm, q, crop)?;
+    let to_disp = |c: Crop| {
+        let img = |x: f32, y: f32| {
+            (
+                (x - cover.u0) / (cover.u1 - cover.u0).max(1e-6),
+                (y - cover.v0) / (cover.v1 - cover.v0).max(1e-6),
+            )
+        };
+        let (a0, b0) = img(c.u0, c.v0);
+        let (a1, b1) = img(c.u1, c.v1);
+        let a = src_to_disp(a0, b0, q, flip);
+        let b = src_to_disp(a1, b1, q, flip);
+        Rect::from_two_pos(Pos2::new(a.0, a.1), Pos2::new(b.0, b.1))
+    };
+    let r = c
+        .map(|c| fit_ratio(to_disp(c), k))
+        .unwrap_or_else(|| largest(k));
+    let frame = |x: f32, y: f32| {
+        let (x, y) = disp_to_src(x, y, q, flip);
+        (
+            cover.u0 + x * (cover.u1 - cover.u0),
+            cover.v0 + y * (cover.v1 - cover.v0),
+        )
+    };
+    let (a, b) = (frame(r.min.x, r.min.y), frame(r.max.x, r.max.y));
+    Some(
+        Crop {
+            u0: a.0,
+            v0: a.1,
+            u1: b.0,
+            v1: b.1,
+        }
+        .norm(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::settings::Aspect;
 
     fn close(a: f32, b: f32) -> bool {
         (a - b).abs() < 1e-4
@@ -289,6 +357,53 @@ mod tests {
             None,
         );
         assert!(close(r.right(), 1.0) && close(r.bottom(), 1.0) && close(r.width(), 0.3));
+    }
+
+    fn close_crop(a: Crop, b: Crop) -> bool {
+        close(a.u0, b.u0) && close(a.v0, b.v0) && close(a.u1, b.u1) && close(a.v1, b.v1)
+    }
+
+    #[test]
+    fn a_new_ratio_reshapes_a_frame_marquee_around_its_centre() {
+        let square = CropSettings {
+            aspect: Aspect::R1x1,
+            ..Default::default()
+        };
+        // a 36 x 24 mm frame shown as scanned; the marquee is 14.4 x 9.6 mm
+        let c = Crop {
+            u0: 0.1,
+            v0: 0.2,
+            u1: 0.5,
+            v1: 0.6,
+        };
+        let r = refit(Some(c), Crop::FULL, (36.0, 24.0), 0, false, &square).unwrap();
+        // 14.4 mm wide, so 14.4 mm high: 0.6 of the frame's height, around v = 0.4
+        let want = Crop {
+            u0: 0.1,
+            v0: 0.1,
+            u1: 0.5,
+            v1: 0.7,
+        };
+        assert!(close_crop(r, want), "{r:?}");
+        // shown turned a quarter: its width on screen is 9.6 mm of the frame's height,
+        // so it becomes 9.6 mm along the frame's width, around u = 0.3
+        let r = refit(Some(c), Crop::FULL, (36.0, 24.0), 1, true, &square).unwrap();
+        let want = Crop {
+            u0: 0.3 - 4.8 / 36.0,
+            v0: 0.2,
+            u1: 0.3 + 4.8 / 36.0,
+            v1: 0.6,
+        };
+        assert!(close_crop(r, want), "{r:?}");
+        // a free ratio changes nothing
+        let free = CropSettings {
+            aspect: Aspect::Free,
+            ..Default::default()
+        };
+        assert_eq!(
+            refit(Some(c), Crop::FULL, (36.0, 24.0), 0, false, &free),
+            None
+        );
     }
 
     #[test]

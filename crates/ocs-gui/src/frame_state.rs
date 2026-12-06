@@ -9,16 +9,19 @@
 //!
 //! With several frames selected, a change in the palette is also written to the other
 //! selected frames, that control only (auto-sync, see [`crate::sync`]); "Copy settings
-//! to selected frames" writes them every control. HDR is never written to another frame.
+//! to selected frames" writes them every control. HDR (its step and its fusion strength)
+//! is never written to another frame.
 //!
 //! HDR is chosen frame by frame: frames start with it off (in a preview of several
-//! frames, all but the one shown, which keeps the palette's), a frame never previewed is
-//! scanned without it, and a frame shown without settings of its own takes the palette's
-//! when it is left with HDR on, so that the choice stays with it.
+//! frames, all but the one shown, which keeps the palette's), and a frame never previewed
+//! is scanned without it, unless it was left with HDR on: it then keeps its HDR alone
+//! (step and fusion strength), still uses the palette as it is at scan time for the
+//! rest, gets its HDR back in the palette when it is shown again, and keeps it when it
+//! is first previewed.
 //!
-//! Each preview locks the exposure and focus it measured to its frame: the frame's scan
-//! reuses them, so that it matches the preview. The lock is not a setting: it never goes
-//! to another frame.
+//! Each preview of the whole frame locks the exposure and focus it measured to its frame:
+//! the frame's scan reuses them, so that it matches the preview. A zoomed preview locks
+//! nothing. The lock is not a setting: it never goes to another frame.
 
 use std::collections::BTreeMap;
 
@@ -26,11 +29,48 @@ use crate::settings::{FrameSettings, GuiSettings};
 use crate::sync::{self, Control};
 use crate::worker::Measured;
 
+/// A frame's HDR: the step of its exposure bracket (0 = a single exposure) and the
+/// strength of its fusion.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Hdr {
+    pub ev: f32,
+    pub fusion: f32,
+}
+
+impl Hdr {
+    fn of_palette(st: &GuiSettings) -> Hdr {
+        Hdr {
+            ev: st.hdr_ev,
+            fusion: st.proc.hdr_fusion,
+        }
+    }
+
+    fn store(self, fs: &mut FrameSettings) {
+        fs.hdr_ev = self.ev;
+        fs.edit.proc.hdr_fusion = self.fusion;
+    }
+
+    fn store_in_palette(self, st: &mut GuiSettings) {
+        st.hdr_ev = self.ev;
+        st.proc.hdr_fusion = self.fusion;
+    }
+}
+
+/// What a frame has of its own.
+#[derive(Debug, Clone, PartialEq)]
+enum Own {
+    /// Its settings, from its first preview on (stale while the frame is shown: the
+    /// palette has them).
+    Settings(Box<FrameSettings>),
+    /// A frame never previewed, left with HDR on: its HDR only (stale while it is
+    /// shown); the rest is the palette's at scan time.
+    Hdr(Hdr),
+}
+
 /// What is kept for one frame.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FrameState {
-    /// The frame's settings (stale while the frame is shown: the palette has them).
-    pub settings: FrameSettings,
+    own: Own,
     /// The exposure and focus measured at its last preview, reused for its scan.
     pub locked: Option<Measured>,
 }
@@ -39,23 +79,49 @@ impl FrameState {
     /// The state a frame starts with when it is first previewed: the palette's settings.
     fn new(palette: &GuiSettings) -> FrameState {
         FrameState {
-            settings: FrameSettings::of(palette),
+            own: Own::Settings(Box::new(FrameSettings::of(palette))),
             locked: None,
         }
     }
 
     /// The state a frame without settings of its own takes from another frame's
-    /// settings `fs` when they are synced or copied to it: all of them but what that
-    /// frame chose for itself alone, HDR (off).
-    fn adopting(fs: &FrameSettings) -> FrameState {
+    /// settings `fs` when they are synced or copied to it, or when it is previewed while
+    /// another is shown: all of them but what that frame chose for itself alone, HDR
+    /// (`hdr`, its own if it chose one, else off).
+    fn adopting(fs: &FrameSettings, hdr: Option<Hdr>) -> FrameState {
         FrameState {
-            settings: FrameSettings {
-                hdr_ev: 0.0,
-                ..fs.clone()
-            },
+            own: Own::Settings(Box::new(adopted(fs, hdr))),
             locked: None,
         }
     }
+
+    /// Its settings, if it has its own.
+    fn settings(&self) -> Option<&FrameSettings> {
+        match &self.own {
+            Own::Settings(s) => Some(s.as_ref()),
+            Own::Hdr(_) => None,
+        }
+    }
+
+    /// Its HDR, if it chose one without settings of its own.
+    fn hdr_only(&self) -> Option<Hdr> {
+        match self.own {
+            Own::Hdr(h) => Some(h),
+            Own::Settings(_) => None,
+        }
+    }
+}
+
+/// The settings `fs` of another frame, with HDR `hdr` (off when `None`).
+fn adopted(fs: &FrameSettings, hdr: Option<Hdr>) -> FrameSettings {
+    let mut settings = FrameSettings {
+        hdr_ev: 0.0,
+        ..fs.clone()
+    };
+    if let Some(h) = hdr {
+        h.store(&mut settings);
+    }
+    settings
 }
 
 /// What an auto-sync wrote: the controls that changed and the frames that received them.
@@ -74,48 +140,71 @@ pub struct FrameStates {
 impl FrameStates {
     /// `frames` are about to be previewed: those without settings of their own take a
     /// copy of the palette `st` (the settings of `shown`, the frame shown), with HDR off
-    /// but for `shown` itself, whose HDR is the palette's.
+    /// but for `shown` itself, whose HDR is the palette's, and for a frame that chose its
+    /// HDR before, which keeps it.
     pub fn previewing(&mut self, frames: &[u32], shown: u32, st: &GuiSettings) {
         for &f in frames {
-            self.frames.entry(f).or_insert_with(|| {
-                if f == shown {
-                    FrameState::new(st)
-                } else {
-                    FrameState::adopting(&FrameSettings::of(st))
-                }
-            });
+            let hdr = match self.frames.get(&f) {
+                Some(s) => match s.hdr_only() {
+                    Some(h) => Some(h),
+                    None => continue,
+                },
+                None => None,
+            };
+            let state = if f == shown {
+                FrameState::new(st)
+            } else {
+                FrameState::adopting(&FrameSettings::of(st), hdr)
+            };
+            self.frames.insert(f, state);
         }
     }
 
     /// The preview area goes from frame `from` to frame `to`: `from` keeps the palette's
-    /// settings if it has its own, or takes them if HDR was turned on for it (HDR is
+    /// settings if it has its own, or its HDR alone if HDR was turned on for it (HDR is
     /// chosen frame by frame); the palette shows `to`'s if it has its own, else it stays
-    /// as it is but for HDR, off.
+    /// as it is but for HDR, `to`'s own or off.
     pub fn show(&mut self, from: u32, to: u32, st: &mut GuiSettings) {
         if from == to {
             return;
         }
         match self.frames.get_mut(&from) {
-            Some(s) => s.settings = FrameSettings::of(st),
-            None if st.hdr_ev > 0.0 => {
-                self.frames.insert(from, FrameState::new(st));
+            Some(FrameState {
+                own: Own::Settings(s),
+                ..
+            }) => **s = FrameSettings::of(st),
+            _ if st.hdr_ev > 0.0 => {
+                let locked = self.locked(from);
+                self.frames.insert(
+                    from,
+                    FrameState {
+                        own: Own::Hdr(Hdr::of_palette(st)),
+                        locked,
+                    },
+                );
             }
-            None => {}
+            _ => {
+                self.frames.remove(&from);
+            }
         }
-        match self.frames.get(&to) {
-            Some(s) => s.settings.store(st),
+        match self.frames.get(&to).map(|s| &s.own) {
+            Some(Own::Settings(s)) => s.store(st),
+            Some(Own::Hdr(h)) => h.store_in_palette(st),
             None => st.hdr_ev = 0.0,
         }
     }
 
     /// The settings `frame` is previewed or scanned with, `shown` being the frame in
-    /// the preview area and `st` the palette: its own, else the palette's (with HDR off
-    /// for a frame other than `shown`).
+    /// the preview area and `st` the palette: its own, else the palette's (with its own
+    /// HDR, or HDR off, for a frame other than `shown`).
     pub fn settings_for(&self, frame: u32, shown: u32, st: &GuiSettings) -> FrameSettings {
         match self.own_settings(frame, shown) {
             Some(s) => s.clone(),
             None if frame == shown => FrameSettings::of(st),
-            None => FrameState::adopting(&FrameSettings::of(st)).settings,
+            None => adopted(
+                &FrameSettings::of(st),
+                self.frames.get(&frame).and_then(FrameState::hdr_only),
+            ),
         }
     }
 
@@ -125,7 +214,7 @@ impl FrameStates {
         self.frames
             .get(&frame)
             .filter(|_| frame != shown)
-            .map(|s| &s.settings)
+            .and_then(FrameState::settings)
     }
 
     /// Auto-sync: the palette (the shown frame `shown`) went from `before` to `after`;
@@ -164,8 +253,8 @@ impl FrameStates {
     }
 
     /// Write `controls` from `from` to each of `frames` but `shown`; a frame without
-    /// settings of its own first takes `base`'s. Returns the frames written, each with
-    /// the controls that changed for it.
+    /// settings of its own first takes `base`'s (and keeps its HDR, if it chose one).
+    /// Returns the frames written, each with the controls that changed for it.
     fn write(
         &mut self,
         frames: &[u32],
@@ -176,13 +265,22 @@ impl FrameStates {
     ) -> Vec<(u32, Vec<Control>)> {
         let mut written = vec![];
         for &f in frames.iter().filter(|&&f| f != shown) {
-            let s = self
+            let state = self
                 .frames
                 .entry(f)
-                .or_insert_with(|| FrameState::adopting(base));
-            let before = s.settings.clone();
-            sync::apply(controls, from, &mut s.settings);
-            written.push((f, sync::changed(&before, &s.settings)));
+                .or_insert_with(|| FrameState::adopting(base, None));
+            if let Some(h) = state.hdr_only() {
+                *state = FrameState {
+                    locked: state.locked,
+                    ..FrameState::adopting(base, Some(h))
+                };
+            }
+            let Own::Settings(s) = &mut state.own else {
+                unreachable!("a frame written has settings of its own");
+            };
+            let before = s.clone();
+            sync::apply(controls, from, s);
+            written.push((f, sync::changed(&before, s)));
         }
         written
     }
@@ -190,9 +288,12 @@ impl FrameStates {
     /// `frame`'s HDR step (0 = a single exposure), `shown` being the frame in the
     /// preview area and `st` the palette.
     pub fn hdr(&self, frame: u32, shown: u32, st: &GuiSettings) -> f32 {
-        match self.own_settings(frame, shown) {
-            Some(s) => s.hdr_ev,
-            None if frame == shown => st.hdr_ev,
+        if frame == shown {
+            return st.hdr_ev;
+        }
+        match self.frames.get(&frame).map(|s| &s.own) {
+            Some(Own::Settings(s)) => s.hdr_ev,
+            Some(Own::Hdr(h)) => h.ev,
             None => 0.0, // a frame never previewed is scanned without HDR
         }
     }
@@ -401,29 +502,31 @@ mod tests {
         let mut frames = four_frames(&mut st); // each its own gain, frame 1 shown
         frames.show(1, 3, &mut st);
         st.hdr_ev = 1.0; // frame 3 is scanned in HDR
+        st.proc.hdr_fusion = 0.7;
         st.crop.resolution = 600.0;
         frames.show(3, 1, &mut st);
         with_curve(&mut st, 0.8);
         st.proc.color_balance = [0.1, 0.0, -0.1];
         st.crop.aspect = crate::settings::Aspect::R3x2;
         st.hdr_ev = 2.0;
+        st.proc.hdr_fusion = 0.4;
 
         let copied = frames.copy_settings(&[1, 2, 3, 6], 1, &st);
         let copied: Vec<u32> = copied.into_iter().map(|(f, _)| f).collect();
         assert_eq!(copied, vec![2, 3, 6]);
         let shown = FrameSettings::of(&st);
-        for (f, hdr) in [(2, 0.0), (3, 1.0), (6, 0.0)] {
-            let fs = frames.settings_for(f, 1, &st);
+        for (f, hdr, fusion) in [(2, 0.0, 1.0), (3, 1.0, 0.7)] {
+            let mut fs = frames.settings_for(f, 1, &st);
             assert_eq!(fs.hdr_ev, hdr, "frame {f} keeps its HDR");
-            assert_eq!(
-                FrameSettings {
-                    hdr_ev: shown.hdr_ev,
-                    ..fs
-                },
-                shown,
-                "frame {f}"
-            );
+            assert_eq!(fs.edit.proc.hdr_fusion, fusion, "and its HDR fusion");
+            fs.hdr_ev = shown.hdr_ev;
+            fs.edit.proc.hdr_fusion = shown.edit.proc.hdr_fusion;
+            assert_eq!(fs, shown, "frame {f}");
         }
+        // frame 6, never previewed, uses the palette (without HDR)
+        let six = frames.settings_for(6, 1, &st);
+        assert_eq!(six.hdr_ev, 0.0);
+        assert_eq!(FrameSettings { hdr_ev: 2.0, ..six }, shown);
         // a frame outside the selection keeps its own
         assert_eq!(frames.settings_for(4, 1, &st).analog_ev[0], 0.4);
     }
@@ -490,6 +593,7 @@ mod tests {
         let mut frames = FrameStates::default();
         with_curve(&mut st, 0.6);
         st.hdr_ev = 1.5; // frame 1, never previewed
+        st.proc.hdr_fusion = 0.5;
         frames.show(1, 4, &mut st); // frame 4, never previewed either
         assert_eq!(st.hdr_ev, 0.0, "frame 4 starts without HDR");
         assert_eq!(
@@ -497,8 +601,58 @@ mod tests {
             "the rest of the palette stays"
         );
         assert_eq!(hdr_frames(&frames, 4, &st), vec![1]);
+        assert!(
+            frames.own_settings(1, 4).is_none(),
+            "frame 1 keeps its HDR only, not a copy of the palette"
+        );
+        st.proc.hdr_fusion = 0.9;
         frames.show(4, 1, &mut st);
         assert_eq!(st.hdr_ev, 1.5);
+        assert_eq!(st.proc.hdr_fusion, 0.5, "and its HDR fusion");
+        // turned off again, it has nothing of its own left
+        st.hdr_ev = 0.0;
+        frames.show(1, 4, &mut st);
+        assert_eq!(hdr_frames(&frames, 4, &st), Vec::<u32>::new());
+    }
+
+    #[test]
+    fn a_frame_never_previewed_with_hdr_follows_later_palette_edits_and_keeps_its_hdr() {
+        let mut st = GuiSettings::default();
+        let mut frames = FrameStates::default();
+        with_curve(&mut st, 0.5);
+        st.hdr_ev = 1.0; // frame 2, never previewed
+        st.proc.hdr_fusion = 0.6;
+        frames.show(2, 3, &mut st);
+        // edits made on frame 3 afterwards
+        with_curve(&mut st, 0.8);
+        st.analog_ev[0] = 0.3;
+        st.proc.hdr_fusion = 1.0;
+        let two = frames.settings_for(2, 3, &st);
+        assert_eq!(mid(&two), 0.8, "frame 2 is scanned with the palette");
+        assert_eq!(two.analog_ev[0], 0.3);
+        assert_eq!(two.hdr_ev, 1.0, "in HDR");
+        assert_eq!(two.edit.proc.hdr_fusion, 0.6);
+        // previewed later: it takes a copy of the palette, with its own HDR
+        frames.previewing(&[2, 3], 3, &st);
+        with_curve(&mut st, 0.2);
+        let two = frames.settings_for(2, 3, &st);
+        assert_eq!(mid(&two), 0.8, "the copy no longer follows the palette");
+        assert_eq!((two.hdr_ev, two.edit.proc.hdr_fusion), (1.0, 0.6));
+        frames.show(3, 2, &mut st);
+        assert_eq!((st.hdr_ev, st.proc.hdr_fusion), (1.0, 0.6));
+        assert_eq!(st.proc.curve.points[1].1, 0.8);
+    }
+
+    #[test]
+    fn a_new_film_forgets_the_hdr_of_frames_never_previewed() {
+        let mut st = GuiSettings::default();
+        let mut frames = FrameStates::default();
+        st.hdr_ev = 1.0; // frame 2, never previewed
+        frames.show(2, 3, &mut st);
+        frames.forget_film();
+        assert_eq!(frames.hdr(2, 3, &st), 0.0);
+        frames.show(3, 2, &mut st);
+        assert_eq!(st.hdr_ev, 0.0);
     }
 
     #[test]

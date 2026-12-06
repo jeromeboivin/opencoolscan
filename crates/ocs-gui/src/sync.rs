@@ -3,9 +3,9 @@
 //!
 //! A [`Control`] is the smallest part of the settings the palette edits on its own: one
 //! curve channel, one slider, one check box or menu. The marquee and HDR are not
-//! controls: the marquee is not in the frame settings, HDR (step and on/off) is chosen per
-//! frame, and so are the dodge & burn strokes, crop and straightening of `proc`, which
-//! belong to one picture.
+//! controls: the marquee is not in the frame settings, HDR (step, on/off and fusion
+//! strength) is chosen per frame, and the dodge & burn strokes, crop and straightening of
+//! `proc` belong to one picture.
 
 use crate::settings::FrameSettings;
 
@@ -100,9 +100,8 @@ controls! {
     // Layout Tools
     Rotate => edit.proc.rotate;
     Flip => edit.proc.flip;
-    // Scanner Extras, HDR / Dodge & Burn
+    // Scanner Extras, HDR / Dodge & Burn (HDR fusion strength goes with HDR)
     KeepIr => edit.proc.keep_ir;
-    HdrFusion => edit.proc.hdr_fusion;
     // exposure metering, exposure, Analog Gain
     AutoExposure => ae;
     Exposure => exposure;
@@ -173,19 +172,21 @@ mod tests {
     }
 
     #[test]
-    fn hdr_strokes_crop_and_straightening_are_no_control() {
+    fn hdr_its_fusion_strokes_crop_and_straightening_are_no_control() {
         let before = frame();
         let mut after = before.clone();
         after.hdr_ev = 2.0;
+        after.edit.proc.hdr_fusion = 0.4;
         after.edit.proc.local.push(Default::default());
         after.edit.proc.crop = Some([0.1, 0.1, 0.9, 0.9]);
         after.edit.proc.straighten = 1.5;
         assert_eq!(changed(&before, &after), vec![]);
     }
 
-    /// Every setting of a frame other than its picture's own (HDR, strokes, crop,
-    /// straightening) is a control (the final scan's resolution is no setting), so that "Copy settings" copies it. Built field by
-    /// field without `..`: a new setting does not compile until it is listed here.
+    /// Every setting of a frame but HDR (step and fusion strength, chosen frame by frame)
+    /// and its picture's own (strokes, crop, straightening) is a control (the final
+    /// scan's resolution is no setting), so that "Copy settings" copies it. Built field
+    /// by field without `..`: a new setting does not compile until it is listed here.
     #[test]
     fn every_other_setting_is_a_control() {
         use crate::settings::{
@@ -296,6 +297,7 @@ mod tests {
         let mut expected = all_changed.clone();
         let base = frame();
         expected.hdr_ev = base.hdr_ev;
+        expected.edit.proc.hdr_fusion = base.edit.proc.hdr_fusion;
         expected.edit.proc.local = base.edit.proc.local;
         expected.edit.proc.crop = base.edit.proc.crop;
         expected.edit.proc.straighten = base.edit.proc.straighten;

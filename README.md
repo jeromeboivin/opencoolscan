@@ -96,8 +96,11 @@ windows, in a modern dark or light theme (View → Dark Theme). See
    palette values): clicking its vignette brings them back into the palette. With several
    frames selected, a change in the palette goes to all of them, that control only (auto
    sync); **Edit → Copy Settings to Selected Frames** gives them all the settings of the
-   frame shown. The crop marquee and HDR stay each frame's own. A previewed frame is
-   scanned with the exposure and focus measured at its preview, so the scan matches it;
+   frame shown. The crop marquee and HDR (step and fusion strength) stay each frame's
+   own, but a new crop ratio reshapes the marquees of the selected frames around their
+   centres. Settings loaded, imported or reset from the **Settings** menu go to the frame
+   shown only. A previewed frame is scanned with the exposure and focus measured at its
+   preview of the whole frame (a zoomed preview keeps them), so the scan matches it;
    frames never previewed are metered and focused when scanned. Changing the film type,
    auto exposure, exposure or analog gain of previewed frames (or moving them) previews
    them again in the background, the frame shown first, while you keep editing; Scan

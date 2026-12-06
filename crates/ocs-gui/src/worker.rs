@@ -30,7 +30,8 @@ pub enum Cmd {
     },
     /// Previews of one frame or of several, one after the other.
     Preview(PreviewJob),
-    /// Preview of `params.area` at `params.dpi` (zoomed preview).
+    /// Preview of `params.area` at `params.dpi` (zoomed preview). It measures nothing the
+    /// frame's scan reuses.
     PreviewArea {
         params: ScanParams,
         hdr_ev: f32,
@@ -160,8 +161,10 @@ pub enum Event {
         raw: RawImage,
         /// Every exposure, when the preview was scanned as an HDR bracket.
         bracket: Option<Box<RawScan>>,
-        /// The exposure (the bracket's base) and focus the preview was scanned with.
-        measured: Measured,
+        /// The exposure (the bracket's base) and focus the preview was scanned with, for
+        /// the frame's scan to reuse; none for a zoomed preview (it measured a part of
+        /// the frame only, which the frame's lock must not follow).
+        measured: Option<Measured>,
     },
     Thumb {
         frame: u32,
@@ -332,12 +335,14 @@ fn log_hdr_ratios(send: &dyn Fn(Event), rep: &process::hdr::MergeReport, ev: &[f
     }
 }
 
-/// Scan a preview (one exposure, or the HDR bracket) and send it. `(k, n)`: the
-/// preview is the k-th (from 0) of a job of `n`.
+/// Scan a preview (one exposure, or the HDR bracket) and send it, with what it measured
+/// when it is a preview of the whole frame (`whole`). `(k, n)`: the preview is the k-th
+/// (from 0) of a job of `n`.
 fn preview(
     s: &mut Scanner,
     p: ScanParams,
     hdr_ev: f32,
+    whole: bool,
     (k, n): (usize, usize),
     send: &dyn Fn(Event),
     cancel: &AtomicBool,
@@ -373,7 +378,7 @@ fn preview(
         send(Event::Preview {
             frame,
             raw: scan.base().clone(),
-            measured: Measured::of(s, Some(&scan), &p),
+            measured: whole.then(|| Measured::of(s, Some(&scan), &p)),
             bracket: Some(Box::new(scan)),
         });
     } else {
@@ -387,7 +392,7 @@ fn preview(
             frame,
             raw,
             bracket: None,
-            measured: Measured::of(s, None, &p),
+            measured: whole.then(|| Measured::of(s, None, &p)),
         });
     }
     Ok(())
@@ -411,7 +416,7 @@ pub fn preview_frames(
             )));
         }
         let p = workflow::preview_params(&fp.params, s.caps.res_x_max);
-        if let Err(e) = preview(s, p, fp.hdr_ev, (k, n), send, cancel) {
+        if let Err(e) = preview(s, p, fp.hdr_ev, true, (k, n), send, cancel) {
             if cancel.load(Ordering::SeqCst) {
                 send(Event::Log(format!(
                     "Preview stopped: {k} of {n} frame(s) previewed."
@@ -454,7 +459,9 @@ fn run(s: &mut Scanner, cmd: Cmd, send: &dyn Fn(Event), cancel: &AtomicBool) -> 
             send(Event::Focus(pos));
         }
         Cmd::Preview(job) => preview_frames(s, &job, send, cancel)?,
-        Cmd::PreviewArea { params, hdr_ev } => preview(s, params, hdr_ev, (0, 1), send, cancel)?,
+        Cmd::PreviewArea { params, hdr_ev } => {
+            preview(s, params, hdr_ev, false, (0, 1), send, cancel)?
+        }
         Cmd::Thumbnails { jobs } => {
             let n = jobs.len().max(1);
             let span = 1.0 / n as f32;
@@ -815,8 +822,10 @@ mod tests {
             .iter()
             .filter_map(|e| match e {
                 Event::Preview {
-                    frame, measured, ..
-                } => Some((*frame, *measured)),
+                    frame,
+                    measured: Some(m),
+                    ..
+                } => Some((*frame, *m)),
                 _ => None,
             })
             .collect()
@@ -846,6 +855,42 @@ mod tests {
             m.exposure.gain, [1.0; 3],
             "measured without the analog gain"
         );
+    }
+
+    #[test]
+    fn a_zoomed_preview_reports_nothing_to_lock() {
+        let mut s = Scanner::open(Box::new(open_sim(SimConfig::default()))).unwrap();
+        let params = ScanParams {
+            frame: 2,
+            dpi: 1450,
+            area: Some(ocs_core::scanner::AreaMm {
+                x0: 5.0,
+                y0: 10.0,
+                x1: 15.0,
+                y1: 20.0,
+            }),
+            auto_exposure: AutoExposure::WhiteBalance,
+            focus: Focus::AutoCentre,
+            lines_per_read: 16,
+            ..Default::default()
+        };
+        let events = RefCell::new(vec![]);
+        let send = |e: Event| events.borrow_mut().push(e);
+        run(
+            &mut s,
+            Cmd::PreviewArea {
+                params,
+                hdr_ev: 0.0,
+            },
+            &send,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let events = events.into_inner();
+        assert_eq!(previewed(&events), vec![2], "the zoomed preview came in");
+        // it measured a part of the frame only: the frame keeps the lock of its last
+        // preview of the whole frame
+        assert_eq!(measured(&events), vec![]);
     }
 
     #[test]

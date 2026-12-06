@@ -361,6 +361,9 @@ pub struct App {
     pub frame_offsets: BTreeMap<u32, f64>,
     /// Each frame's own settings, and the exposure and focus measured at its preview.
     pub frame_states: FrameStates,
+    /// The frame shown and its settings at the start of the pass of the UI: what the
+    /// pass changes in them is synced to the selection (see [`App::auto_sync`]).
+    sync_base: Option<(u32, FrameSettings)>,
     /// Frames to preview again because their exposure settings or position changed, and
     /// a scan waiting for them (with its answer to the file-clash question).
     pub repreview: repreview::Queue<(Vec<u32>, Option<crate::documents::ClashChoice>)>,
@@ -471,6 +474,7 @@ impl App {
             strip: None,
             frame_offsets: BTreeMap::new(),
             frame_states: FrameStates::default(),
+            sync_base: None,
             repreview: repreview::Queue::default(),
             real_previews: BTreeSet::new(),
             auto_overview: false,
@@ -763,10 +767,30 @@ impl App {
         self.selected.len() > 1 && self.selected.contains(&self.frame)
     }
 
-    /// Before the pass that may edit the palette: the frame shown and its settings, to
-    /// sync the changes to the selection and see whether they make previews stale.
-    fn sync_base(&self) -> Option<(u32, FrameSettings)> {
+    /// The frame shown and its settings now, as the base of an auto-sync: what changes
+    /// from here on is synced to the selection, and makes previews stale or not.
+    fn sync_base_now(&self) -> Option<(u32, FrameSettings)> {
         (self.target == Target::Scan).then(|| (self.frame, FrameSettings::of(&self.st)))
+    }
+
+    /// Settings > Load, Import, Reset: `s` replaces the scan window's settings for the
+    /// frame shown alone. They are not synced to the selection (the auto-sync of this
+    /// pass starts from them); the frame shown is previewed again if it has a preview
+    /// and its film type, auto exposure mode, exposure or analog gain changed.
+    pub fn load_settings(&mut self, s: &GuiSettings) {
+        let before = FrameSettings::of(&self.st);
+        self.st.apply_scan_settings(s);
+        self.proc_dirty = true;
+        if self.target != Target::Scan {
+            return;
+        }
+        let again = repreview::loaded(self.frame, &before, &FrameSettings::of(&self.st), |f| {
+            self.real_previews.contains(&f)
+        });
+        self.queue_re_preview(&again);
+        if self.sync_base.is_some() {
+            self.sync_base = self.sync_base_now();
+        }
     }
 
     /// Auto-sync, after that pass: the controls the palette changed for the frame shown
@@ -794,6 +818,16 @@ impl App {
                 );
             }
             self.vignettes_changed(&synced.frames, ctx);
+            if synced.controls.iter().any(|c| {
+                matches!(
+                    c,
+                    crate::sync::Control::CropAspect
+                        | crate::sync::Control::CropAspectCustom
+                        | crate::sync::Control::CropPortrait
+                )
+            }) {
+                self.refit_marquees(&synced.frames);
+            }
             (synced.controls, synced.frames)
         } else {
             (crate::sync::changed(&before, &after), vec![])
@@ -801,6 +835,24 @@ impl App {
         if repreview::invalidates(&controls) {
             let frames = repreview::affected(frame, &reached, |f| self.real_previews.contains(&f));
             self.queue_re_preview(&frames);
+        }
+    }
+
+    /// The crop ratio of `frames` (not the one shown) changed: their marquees take it,
+    /// each around its centre in the frame as it is shown. Frames without a marquee
+    /// stay without.
+    fn refit_marquees(&mut self, frames: &[u32]) {
+        for &f in frames.iter().filter(|&&f| f != self.frame) {
+            let Some(&c) = self.crops.get(&f) else {
+                continue;
+            };
+            let fs = self.frame_states.settings_for(f, self.frame, &self.st);
+            let (fw, fh) = self.frame_mm(f);
+            let (q, flip) = (fs.edit.proc.rotate, fs.edit.proc.flip);
+            let mm = (fw as f32, fh as f32);
+            if let Some(c) = crate::crop::refit(Some(c), Crop::FULL, mm, q, flip, &fs.crop) {
+                self.crops.insert(f, c);
+            }
         }
     }
 
@@ -921,7 +973,7 @@ impl App {
         self.thumbs.clear();
     }
 
-    /// `frames` are about to be previewed by hand (Preview, Autoexposure, zoom): those
+    /// `frames` are about to be previewed by hand (Preview, Autoexposure): those
     /// previewed for the first time take a copy of the palette, and they leave the
     /// re-preview queue (they measure the settings as they are).
     pub fn previewing(&mut self, frames: &[u32]) {
@@ -1618,13 +1670,12 @@ impl App {
 
     pub fn reset_to_defaults(&mut self) {
         let d = GuiSettings::default();
-        self.st.apply_scan_settings(&GuiSettings {
+        self.load_settings(&GuiSettings {
             out_dir: self.st.out_dir.clone(),
             naming: self.st.naming.clone(),
             ..d
         });
         self.crops.clear();
-        self.proc_dirty = true;
     }
 
     // ------------------------------------------------------------------ events
@@ -1669,10 +1720,13 @@ impl App {
                     bracket,
                     measured,
                 } => {
-                    // the frame's scan reuses the exposure and focus of its preview
-                    // (unless a change made them stale meanwhile: it is previewed again)
-                    if self.repreview.previewed(frame) {
-                        self.frame_states.lock(frame, measured);
+                    // the frame's scan reuses the exposure and focus of its preview of
+                    // the whole frame (unless a change made them stale meanwhile: it is
+                    // previewed again); a zoomed preview leaves them as they are
+                    if let Some(measured) = measured {
+                        if self.repreview.previewed(frame) {
+                            self.frame_states.lock(frame, measured);
+                        }
                     }
                     match bracket {
                         Some(b) => {
@@ -2461,10 +2515,7 @@ impl App {
                 .pick_file()
             {
                 match settings::load_file(&p) {
-                    Some(s) => {
-                        self.st.apply_scan_settings(&s);
-                        self.proc_dirty = true;
-                    }
+                    Some(s) => self.load_settings(&s),
                     None => self.dlg.message = Some("Error reading from settings file.".into()),
                 }
             }
@@ -2485,8 +2536,7 @@ impl App {
         for n in names.iter().take(9) {
             if ui.button(n).clicked() {
                 if let Some(s) = settings::load_named(n) {
-                    self.st.apply_scan_settings(&s);
-                    self.proc_dirty = true;
+                    self.load_settings(&s);
                 }
                 ui.close_menu();
             }
@@ -2504,8 +2554,7 @@ impl App {
             .clicked()
         {
             if let Some(u) = self.st.user_settings.clone() {
-                self.st.apply_scan_settings(&u);
-                self.proc_dirty = true;
+                self.load_settings(&u);
             }
             ui.close_menu();
         }
@@ -3593,7 +3642,7 @@ impl eframe::App for App {
         self.autosave(ctx, false);
         self.autosave_documents(ctx, false);
         // what the script and the windows change from here on is synced to the selection
-        let sync_base = self.sync_base();
+        self.sync_base = self.sync_base_now();
         if !self.script.is_empty() {
             self.run_script(ctx);
         }
@@ -3659,7 +3708,8 @@ impl eframe::App for App {
             self.progress_window(ctx, area);
         }
         self.dialogs(ctx, area);
-        self.auto_sync(sync_base, ctx);
+        let base = self.sync_base.take();
+        self.auto_sync(base, ctx);
     }
 }
 

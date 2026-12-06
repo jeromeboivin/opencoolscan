@@ -537,7 +537,11 @@ impl App {
                     .filter(|&r| r >= want)
                     .min()
                     .unwrap_or(caps.res_x_max);
-                self.previewing(&[self.frame]);
+                // a frame previewed for the first time takes a copy of the palette; a
+                // zoomed preview measures a part of the frame only, so the frame keeps
+                // its lock, and its place in the re-preview queue
+                self.frame_states
+                    .previewing(&[self.frame], self.frame, &self.st);
                 self.progress_open = true;
                 self.pending_cover = c;
                 self.send(
@@ -848,26 +852,16 @@ impl App {
             }
             .norm()
         };
-        // imposed ratio, in display units: k = ratio * displayed height / displayed width
-        let ratio_k = {
+        // imposed ratio, in display units
+        let frame_mm = {
             let (fw, fh) = self.frame_mm(self.frame);
-            let (fw, fh) = (fw as f32, fh as f32);
-            let (cw, ch) = ((pv.u1 - pv.u0) * fw, (pv.v1 - pv.v0) * fh);
-            let rot = q % 2 == 1;
-            let (wd, hd) = if rot { (ch, cw) } else { (cw, ch) };
-            let frame_ratio = if rot { fh / fw } else { fw / fh };
-            let c = &self.st.crop;
-            c.aspect
-                .ratio(frame_ratio, c.aspect_custom, c.portrait)
-                .map(|r| r * hd / wd.max(1e-6))
+            (fw as f32, fh as f32)
         };
+        let ratio_k = crop::display_ratio(pv, frame_mm, q, &self.st.crop);
         if std::mem::take(&mut self.crop_aspect_dirty) {
-            if let Some(k) = ratio_k {
-                let cur = self.crops.get(&self.frame).copied().map(crop_to_disp);
-                let r = cur
-                    .map(|r| crop::fit_ratio(r, k))
-                    .unwrap_or_else(|| crop::largest(k));
-                self.crops.insert(self.frame, disp_to_crop(r));
+            let cur = self.crops.get(&self.frame).copied();
+            if let Some(c) = crop::refit(cur, pv, frame_mm, q, flip, &self.st.crop) {
+                self.crops.insert(self.frame, c);
             }
         }
         if let Some(h) = resp.hover_pos() {
