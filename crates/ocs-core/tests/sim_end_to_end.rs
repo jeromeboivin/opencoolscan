@@ -482,3 +482,36 @@ fn hdr_keeps_the_tones_that_are_not_clipped() {
         );
     }
 }
+
+/// A frame moved towards the strip start: its window begins in the previous holder slot,
+/// so the scan is joined from two pieces. The joined image must be the same picture as
+/// the unshifted scan, moved by the shift (no sideways error at the join).
+#[test]
+fn negative_frame_offset_joins_pieces_without_shifting_them() {
+    let scan = |offset_mm: f64| {
+        let mut sc = open(SimConfig {
+            noise: 0.0,
+            ..SimConfig::default()
+        });
+        let p = ScanParams {
+            dpi: 290,
+            frame: 6,
+            offset_mm,
+            ..Default::default()
+        };
+        ocs_core::workflow::scan_frame(&mut sc, &p, &mut |_| true).unwrap()
+    };
+    let (a, b) = (scan(0.0), scan(-1.0));
+    // -1 mm is 114 device px = 11 rows at 290 dpi (10 px per row)
+    let shift = 11usize;
+    let w = a.width as usize * a.channels as usize;
+    let (mut sum, mut n) = (0f64, 0u64);
+    for r in 50..(a.height as usize - 50) {
+        for c in (0..w).step_by(3) {
+            sum += (b.data[(r) * w + c] as f64 - a.data[(r - shift) * w + c] as f64).abs();
+            n += 1;
+        }
+    }
+    let mean = sum / n as f64;
+    assert!(mean < 100.0, "joined piece misplaced: mean difference {mean:.0}");
+}

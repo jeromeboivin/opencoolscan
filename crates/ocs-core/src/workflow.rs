@@ -623,16 +623,23 @@ fn join_rows(
         // no overlap: the rows meeting at the seam are nearly identical in content,
         // which still pins down the sideways shift
         let k = 3.min(next.height as usize).min(n_prev as usize);
+        let seam = |dx: i64| -> f64 {
+            (0..k)
+                .map(|r| sad_rows(n_prev as usize - 1 - r, r, dx))
+                .sum()
+        };
         let mut best = (f64::MAX, 0i64);
         for dx in -DX..=DX {
-            let sad: f64 = (0..k)
-                .map(|r| sad_rows(n_prev as usize - 1 - r, r, dx))
-                .sum();
+            let sad = seam(dx);
             if sad < best.0 {
                 best = (sad, dx);
             }
         }
-        dx_best = best.1;
+        // Only believe a sideways shift that clearly explains the seam. Rows that do not
+        // meet at all (a stalled piece's rows past the slot end, or flat film) match no
+        // shift, and the best of those is noise: joining with it moves the whole next
+        // piece sideways.
+        dx_best = if best.0 < 0.5 * seam(0) { best.1 } else { 0 };
         log::info!("join: no overlap, sideways shift {dx_best} px from the seam rows");
     }
     // keep every valid row of `prev`; drop the rows of `next` it already covers
