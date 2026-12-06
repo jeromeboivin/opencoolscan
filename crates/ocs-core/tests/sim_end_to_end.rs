@@ -515,3 +515,55 @@ fn negative_frame_offset_joins_pieces_without_shifting_them() {
     let mean = sum / n as f64;
     assert!(mean < 100.0, "joined piece misplaced: mean difference {mean:.0}");
 }
+
+/// A scanner whose command parser is out of step (a previous program died mid-command)
+/// refuses the first MODE SELECT with 05/2c. Opening must resynchronise and succeed.
+#[test]
+fn open_recovers_when_mode_select_is_refused_once() {
+    use ocs_core::protocol::Sense;
+    use ocs_core::transport::{Reply, Transport};
+
+    // The simulator only answers a phase query while a CDB is pending, so its idle
+    // resynchronisation cannot be exercised here: `recover` is stubbed and counted.
+    struct RefuseModeSelectOnce {
+        inner: Box<dyn Transport>,
+        armed: bool,
+        recovered: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl Transport for RefuseModeSelectOnce {
+        fn command(&mut self, packet: &[u8], data_in: usize) -> ocs_core::Result<Reply> {
+            if self.armed && packet.first() == Some(&0x15) {
+                self.armed = false;
+                return Ok(Reply {
+                    data: vec![],
+                    sense: Sense {
+                        key: 5,
+                        asc: 0x2c,
+                        ascq: 0,
+                        extra: 0,
+                    },
+                });
+            }
+            self.inner.command(packet, data_in)
+        }
+        fn describe(&self) -> String {
+            self.inner.describe()
+        }
+        fn recover(&mut self) -> ocs_core::Result<()> {
+            self.recovered
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    let recovered = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let t = RefuseModeSelectOnce {
+        inner: Box::new(open_sim(SimConfig::default())),
+        armed: true,
+        recovered: recovered.clone(),
+    };
+    let sc = Scanner::open(Box::new(t)).expect("open after resynchronising");
+    assert_eq!(sc.model, Model::Ls40);
+    assert_eq!(sc.caps.frames, 6);
+    assert_eq!(recovered.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
