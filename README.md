@@ -3,6 +3,8 @@
 An open-source replacement for **Nikon Scan** on Linux, written in Rust, for the
 **Nikon Coolscan IV ED (LS-40)** film scanner.
 
+![OpenCoolScan scan window with a strip of black & white pictures from a Coolscan IV, a seagull stealing a fry at Fisherman's Wharf, San Francisco](docs/screenshot.png)
+
 * Pure-Rust USB driver ([nusb](https://crates.io/crates/nusb)): no libusb, no SANE, no Windows VM.
 * A graphical app (`opencoolscan`) and a command-line tool (`ocs`).
 * Colour negatives, slides and B&W film, with IR dust removal, scratch removal, frame detection
@@ -207,6 +209,8 @@ Run `ocs <command> --help` to see every option.
 every command byte-for-byte, and emulates the SA-21 slot limits. With
 `OCS_SIM_EXPOSED=2 OCS_SIM_SHIFT=2000`, it simulates a short strip whose pictures straddle the
 holder slots, like a real roll.
+
+`OCS_SIM_PICTURES=a.tif,b.tif,…` puts real pictures (grey TIFF/PNG/JPEG, positive) on the simulated strip instead of the synthetic ones.
 
 `OCS_GUI_SCRIPT="detect,frame=2,preview,scan,quit"` drives the GUI automatically, for headless
 tests under Xvfb. Each step waits for the scanner, but a step written `&step` runs at once

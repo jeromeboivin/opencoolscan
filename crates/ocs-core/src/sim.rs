@@ -45,6 +45,57 @@ pub struct SimConfig {
     /// Longest exposure the lamp/CCD accepts (device units); longer requests are clamped,
     /// like a scanner that cannot expose a dense negative any longer.
     pub max_exposure: Option<u32>,
+    /// Real pictures (positive luminance) shown instead of the synthetic scene, frame k
+    /// using `pictures[k % len]`. Empty = synthetic scene.
+    pub pictures: Vec<std::sync::Arc<SimPicture>>,
+}
+
+/// A grey picture (0..255) standing for the scene exposed on one frame.
+#[derive(Debug)]
+pub struct SimPicture {
+    pub w: usize,
+    pub h: usize,
+    pub data: Vec<u8>,
+}
+
+impl SimPicture {
+    /// Load a picture file, reduced to at most 1400 px on its long side, contrast-stretched.
+    pub fn load(path: &std::path::Path) -> Option<SimPicture> {
+        let g = image::open(path).ok()?.to_luma16();
+        let (w, h) = (g.width() as usize, g.height() as usize);
+        let f = (w.max(h) / 1400).max(1);
+        let (nw, nh) = (w / f, h / f);
+        let mut v = vec![0f32; nw * nh];
+        for y in 0..nh {
+            for x in 0..nw {
+                let mut a = 0f32;
+                for dy in 0..f {
+                    for dx in 0..f {
+                        a += g.get_pixel((x * f + dx) as u32, (y * f + dy) as u32).0[0] as f32;
+                    }
+                }
+                v[y * nw + x] = a / (f * f) as f32;
+            }
+        }
+        let mut sorted = v.clone();
+        sorted.sort_by(|a, b| a.total_cmp(b));
+        let lo = sorted[sorted.len() / 200];
+        let hi = sorted[sorted.len() - 1 - sorted.len() / 200];
+        let data = v
+            .iter()
+            .map(|&x| (((x - lo) / (hi - lo).max(1.0)).clamp(0.0, 1.0) * 255.0) as u8)
+            .collect();
+        Some(SimPicture { w: nw, h: nh, data })
+    }
+
+    /// Luminance 0..1 at `(u, v)`: `u` along the strip, `v` across it (both 0..1). A portrait
+    /// picture lies sideways on the strip, like on real film.
+    fn sample(&self, u: f64, v: f64) -> f64 {
+        let (px, py) = if self.w >= self.h { (u, v) } else { (v, 1.0 - u) };
+        let x = ((px * self.w as f64) as usize).min(self.w - 1);
+        let y = ((py * self.h as f64) as usize).min(self.h - 1);
+        self.data[y * self.w + x] as f64 / 255.0
+    }
 }
 
 impl Default for SimConfig {
@@ -62,6 +113,7 @@ impl Default for SimConfig {
             slot_x_jitter: 0,
             adapter_pages: true,
             max_exposure: None,
+            pictures: Vec::new(),
         }
     }
 }
@@ -173,6 +225,11 @@ impl SimDevice {
             }
             let u = (x - 140.0) / (BOUNDARY_X as f64 - 280.0);
             let v = (fy - 120.0) / 4100.0;
+            if !self.cfg.pictures.is_empty() {
+                let pic = &self.cfg.pictures[frame as usize % self.cfg.pictures.len()];
+                // film width runs along x, the strip along y
+                return pic.sample(v, 1.0 - u);
+            }
             let f = frame + 1.0;
             let sky = (1.0 - v) * 0.8;
             let sun = (-(((u - 0.3 * f / 3.0).powi(2) + (v - 0.3).powi(2)) / 0.01)).exp();
@@ -188,7 +245,8 @@ impl SimDevice {
             };
             ((sky + ground) * tint + sun).clamp(0.0, 1.0)
         };
-        let dust = self.dust(x, y);
+        // real pictures come without the synthetic dust and hair
+        let dust = if self.cfg.pictures.is_empty() { self.dust(x, y) } else { 1.0 };
         if c == 3 {
             // Dyes are transparent in IR; dust and the hair are not.
             return (0.92 * dust).max(0.005);

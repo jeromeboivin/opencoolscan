@@ -506,8 +506,20 @@ impl App {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(d)
         };
+        // OCS_SIM_PICTURES=a.tif,b.tif,…: real pictures on the simulated strip
+        let pictures: Vec<_> = std::env::var("OCS_SIM_PICTURES")
+            .unwrap_or_default()
+            .split(',')
+            .filter_map(|p| ocs_core::sim::SimPicture::load(std::path::Path::new(p)))
+            .map(std::sync::Arc::new)
+            .collect();
         self.use_sim.then(|| SimConfig {
-            film: self.sim_film,
+            film: if pictures.is_empty() {
+                self.sim_film
+            } else {
+                ocs_core::sim::FilmKind::BlackAndWhite
+            },
+            pictures,
             // e.g. OCS_SIM_EXPOSED=2 OCS_SIM_SHIFT=2000: a short strip whose pictures
             // straddle the holder slots, like a real roll
             exposed_frames: env_u32("OCS_SIM_EXPOSED", 6),
