@@ -27,6 +27,17 @@ use crate::settings::{self, film_type, FrameSettings, GuiSettings};
 use crate::theme::{self, Icon};
 use crate::worker::{self, Cmd, Event, FrameJob, FramePreview, PreviewJob, SaveSpec, ScanJob};
 
+/// Sampling for every picture texture. Pictures are nearly always shown much smaller than
+/// their pixels (a 4000 px scan fitted into a window), and plain bilinear then skips most
+/// of the source pixels and renders film grain as harsh aliased noise. Mipmaps with
+/// trilinear filtering average all the pixels instead, like a proper area resample.
+pub const IMAGE_TEXTURE: TextureOptions = TextureOptions {
+    magnification: egui::TextureFilter::Linear,
+    minification: egui::TextureFilter::Linear,
+    wrap_mode: egui::TextureWrapMode::ClampToEdge,
+    mipmap_mode: Some(egui::TextureFilter::Linear),
+};
+
 /// Normalised crop rectangle in *scanner* (unrotated) coordinates, 0..1 of the frame.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Crop {
@@ -1995,7 +2006,7 @@ impl App {
                     [before.width as usize, before.height as usize],
                     &before.to_rgba8(),
                 ),
-                TextureOptions::LINEAR,
+                IMAGE_TEXTURE,
             )
         });
         self.preview_tex = Some(ctx.load_texture(
@@ -2004,7 +2015,7 @@ impl App {
                 [disp.width as usize, disp.height as usize],
                 &disp.to_rgba8(),
             ),
-            TextureOptions::LINEAR,
+            IMAGE_TEXTURE,
         ));
         // pre-curve image for the eyedroppers / auto contrast (unrotated)
         s.curve = Default::default();
@@ -2829,7 +2840,7 @@ impl App {
                             [shown.width as usize, shown.height as usize],
                             &shown.to_rgba8(),
                         ),
-                        TextureOptions::LINEAR,
+                        IMAGE_TEXTURE,
                     ));
                     d.cmp.tex_gen = done.gen;
                 }
@@ -2855,7 +2866,7 @@ impl App {
                     [shown.width as usize, shown.height as usize],
                     &shown.to_rgba8(),
                 ),
-                TextureOptions::LINEAR,
+                IMAGE_TEXTURE,
             ));
             d.tex_gen = done.gen;
             if done.full {
@@ -2914,7 +2925,7 @@ impl App {
                         [small.width as usize, small.height as usize],
                         &small.to_rgba8(),
                     ),
-                    TextureOptions::LINEAR,
+                    IMAGE_TEXTURE,
                 ));
                 d.tex_gen = d.gen; // shows the image as it is (not "Processing...")
             }
@@ -3635,7 +3646,7 @@ fn mask_texture(
     Some(ctx.load_texture(
         format!("mask{id}"),
         ColorImage::from_rgba_unmultiplied([img.width as usize, img.height as usize], &rgba),
-        TextureOptions::LINEAR,
+        IMAGE_TEXTURE,
     ))
 }
 

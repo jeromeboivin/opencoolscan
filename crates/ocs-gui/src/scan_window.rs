@@ -6,12 +6,12 @@ use std::collections::BTreeMap;
 
 use eframe::egui::{
     self, Align2, Color32, ColorImage, FontId, Pos2, Rect, Sense, Stroke, StrokeKind,
-    TextureOptions, Ui, Vec2,
+    Ui, Vec2,
 };
 
 use ocs_core::process::{self, DustMode, ProcessSettings};
 
-use crate::app::{disp_to_src, src_to_disp, App, Crop, Cursor, PreviewTab};
+use crate::app::{disp_to_src, IMAGE_TEXTURE, src_to_disp, App, Crop, Cursor, PreviewTab};
 use crate::crop;
 use crate::settings::FilmKind;
 use crate::theme::{self, Dir, Icon};
@@ -1323,7 +1323,7 @@ impl App {
                         [img.width as usize, img.height as usize],
                         &img.to_rgba8(),
                     ),
-                    TextureOptions::LINEAR,
+                    IMAGE_TEXTURE,
                 ));
                 t.dirty = false;
             }
@@ -1499,7 +1499,7 @@ impl App {
                     [img.width as usize, img.height as usize],
                     &img.to_rgba8(),
                 ),
-                TextureOptions::LINEAR,
+                IMAGE_TEXTURE,
             ));
         }
         let tex = strip.tex.clone().unwrap();
